@@ -12,7 +12,7 @@ changed words the speaker actually said. For example:
 The speech model (Ivy lite: Qwen3-ASR-1.7B fine-tuned to hear and clean in one pass, self-corrections applied)
 decides what was **meant**. The rulebooks do only two jobs:
 - refuse output that was never said (book 1);
-- format what was said, in the chosen tone.
+- format what was said.
 
 They never guess meaning.
 
@@ -26,7 +26,7 @@ Test the books on their own (no app build needed):
    - turning explicit spoken commands into symbols (books 3 and 5);
    - writing number words as digits, and big round amounts with the scale word ("18 lakhs") (book 4);
    - casing (book 6);
-   - the tone's word swaps from fixed lists: Standard and Professional only (book 7);
+   - the word swaps from a fixed list (book 7);
    - adding missing apostrophes (book 8).
 3. **When in doubt, leave it as spoken.** A missed format is cheap; a changed word is a hallucination.
 4. **Idempotent.** Running a book twice gives the same text as running it once.
@@ -129,18 +129,10 @@ Only the **case** changes, never the word.
 - Days, months ("may"/"march" need a date word), holidays, nationalities/languages, time zones (IST, EST).
 - Sentence starts and "I".
 
-## Book 7 — Tone (`tone.rs`)
-Each tone is a step up from the one before (2026-10-06; research: rule-based formality keeps meaning best, GYAFC 2018).
-- **Casual: texting style.** The speaker's own wording ("gonna", "like", "yeah") stays; sentence-ending full stops are dropped and each sentence goes on its own line (run after every other book, so nothing adds a full stop back). "?", "!", "...", abbreviations (Dr., e.g., p.m.) and numbers stay.
-- **Standard:**
-  - slang → full words (gonna, wanna, gotta, kinda, cuz …);
-  - ", like," and ", you know," are dropped;
-  - "off of" → "off".
-- **Professional:** Standard, plus
-  - contractions written out (don't → do not, can't → cannot, it's been → it has been, I'd been → I had been);
-  - chat words → formal (yeah → yes, nope → no, btw → by the way, asap → as soon as possible, thanks → thank you);
-  - an opening "Honestly, / Basically, / Literally, / Actually," is dropped;
-  - no exclamation marks ("!" → ".").
+## Book 7 — Wording (`wording.rs`)
+- Slang → full words (gonna, wanna, gotta, kinda, cuz …).
+- ", like," and ", you know," are dropped.
+- "off of" → "off".
 - **Removed for good:** grammar "fixes", homophone guesses, sound-alike guesses, and phrase rewrites ("in order to" → "to").
 
 ## Book 8 — Typography (`typography.rs`)
@@ -149,10 +141,3 @@ Each tone is a step up from the one before (2026-10-06; research: rule-based for
 - "e g" → e.g., "i e" → i.e., "et cetera" → etc.
 - A final dangling and/but/or/because is dropped (not "so": "I think so").
 - Spacing and punctuation hygiene ("…" kept, " .ts" kept).
-
-## Touch Up (`spellcheck.rs`, not a book: only when the user clicks it)
-- Fixes misspelled words in a dictation that was already pasted ("recieve" → "receive"). Never rephrases.
-- Checks only plain lowercase words of 3+ letters: names, acronyms, numbers, emails, file names and contractions are never touched.
-- Leaves known words and a keep list (Indian English, Hinglish, chat words: lakh, chai, yaar, haan …) alone.
-- A fix must be a common word, 1 edit away (2 for words of 6+ letters); the most frequent candidate wins.
-- Word list: SymSpell's English frequency dictionary (80,000 words, MIT).

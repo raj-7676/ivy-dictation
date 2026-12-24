@@ -4,7 +4,7 @@ Ivy's own code is under the MIT License with the Commons Clause condition: free 
 not for sale (see [LICENSE](LICENSE)). It is built on the open-source work below. Everything listed allows
 free use, changes and redistribution, as long as the notices are kept.
 
-## The speech model (shipped in the release)
+## The speech model
 
 `ivy-lite-Q8_0.gguf` and `mmproj-ivy-lite-f16.gguf` are a fine-tuned version of
 **Qwen3-ASR-1.7B** by the Qwen team, Alibaba Cloud, licensed under the **Apache License 2.0**
@@ -16,6 +16,21 @@ means. The fine-tune was merged into the weights and converted to GGUF (Q8_0 lan
 F16 audio projector) for llama.cpp. The fine-tuned model is distributed under the Apache 2.0 license with the
 Commons Clause condition (free to use, not for sale; [LICENSES/IVY-MODEL-LICENSE.txt](LICENSES/IVY-MODEL-LICENSE.txt)).
 The original Qwen3-ASR-1.7B stays under the plain Apache 2.0 license from its authors.
+
+## The Grammar and Formal model (downloaded only when the user asks)
+
+`ivy-rewrite-Q4_K_M.gguf` is **og-tone-qwen3.5-4b v1.0.0** by the [OGrammar](https://github.com/zazzn/ogrammar)
+project ([model page](https://huggingface.co/zazzn/og-tone-qwen3.5-4b)), licensed under the
+**Apache License 2.0** ([LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt)). It is itself a modified version of
+[Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B), Copyright (c) Alibaba Cloud / Qwen team, Apache License 2.0.
+
+Change made by the Ivy project: the file's tensor layout was converted for the llama.cpp version Ivy ships.
+The weights are unchanged.
+
+From the model's own notice: the base weights were fine-tuned with QLoRA on tone-rewrite and proofreading data,
+merged and quantized to Q4_K_M. Its training inputs include sentences from the Leipzig Corpora Collection
+(https://wortschatz.uni-leipzig.de, CC BY 4.0; Wikipedia-derived text CC BY-SA) and Tatoeba
+(https://tatoeba.org, CC BY 2.0 FR), and synthetic texts and targets generated with the DeepSeek and Qwen models.
 
 ## Bundled in the installer
 
@@ -37,8 +52,8 @@ Voice-over generated with [ElevenLabs](https://elevenlabs.io).
 | [Tauri](https://tauri.app) | Desktop app framework and installer | MIT or Apache 2.0 |
 | [React](https://react.dev), [Vite](https://vite.dev), [Tailwind CSS](https://tailwindcss.com), [Motion](https://motion.dev), [Lucide](https://lucide.dev) | User interface | MIT / ISC |
 | [cpal](https://github.com/RustAudio/cpal) | Microphone capture | Apache 2.0 |
-| SymSpell English frequency dictionary by Wolf Garbe | Touch Up spell-check word list | MIT ([src-tauri/data/en-80k.LICENSE.txt](src-tauri/data/en-80k.LICENSE.txt)) |
-| Plus Jakarta Sans, Syne, JetBrains Mono (via Fontsource) | Fonts | SIL Open Font License 1.1 |
+| SymSpell English frequency dictionary by Wolf Garbe | Tells English from other languages before a Formal rewrite | MIT ([src-tauri/data/en-80k.LICENSE.txt](src-tauri/data/en-80k.LICENSE.txt)) |
+| Unbounded, Gabarito (via Fontsource) | Fonts | SIL Open Font License 1.1 |
 
 The complete list of Rust and npm dependencies, with versions, is in `src-tauri/Cargo.lock` and
 `package-lock.json`. Each package's own license file is included in its source.

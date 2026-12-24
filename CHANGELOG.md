@@ -2,12 +2,22 @@
 
 All notable changes to Ivy. Downloads are on the [Releases page](https://github.com/raj-7676/ivy-dictation/releases).
 
-## 0.3.2 (2026-12-24)
+## 0.4.0 (2026-12-25)
 
+- **Original | Grammar | Formal.** Right after Ivy types, a small slider shows for a few seconds. Slide it to Grammar and the mistakes are fixed, or to Formal for a business tone; the text changes in place. Original always brings back exactly what you said. It runs on your PC like everything else, with a second model that Ivy downloads only when you ask (2.7 GB, in Settings). On a GeForce RTX 4060 a sentence takes about a third of a second, on an i7 processor 1 to 4 seconds. Formal works in English. It replaces Touch Up and the old Tone screen.
+- **New look.** Every overlay, button, switch and slider is now made of moving honey, and it follows your finger when you drag. It only draws while something moves.
+- **Setup shows your keys being pressed**, one by one.
+- **Windows and Android only.** Ivy for Linux is no longer made. Version 0.3.1 for Linux stays on the Releases page.
 - **Less waiting after you let go.** Ivy now listens and reads along while you are still talking, instead of starting when you stop. On 53 real dictations with a GeForce RTX 4060, the total wait was 1.6x shorter, and about 2x shorter for dictations over a minute. It helps without a graphics card too.
-- **Fixed: Ivy was sometimes much slower than usual (Windows).** Windows treats a program without an open window as background work and may move it to the processor's slow, power-saving cores. Ivy got slower there, and very slow when those cores were busy. Ivy now asks Windows for normal speed.
+- **Fixed: Ivy was sometimes much slower than usual.** Windows treats a program without an open window as background work and may move it to the processor's slow, power-saving cores. Ivy got slower there, and very slow when those cores were busy. Ivy now asks Windows for normal speed.
 - **Fixed: a slow first dictation after a new graphics driver or a fresh install.** The graphics card has to prepare Ivy's programs once, and your first dictation used to wait for that (5 to 9 seconds in our tests). Ivy now does it with a short practice run when it starts.
-- **Graphics driver updates while Ivy is running (Windows).** Ivy notices the new driver and restarts itself quietly in the background once you aren't using it, so it is ready for the next dictation.
+- **Graphics driver updates while Ivy is running.** Ivy notices the new driver and restarts itself quietly in the background once you aren't using it, so it is ready for the next dictation.
+- **Smooth while Ivy works, and so is everything else.** Ivy's model now lets the screen go first on the graphics card. The overlay keeps its full speed while Ivy reads and writes, and a game or video next to it no longer stutters when you dictate (needs "Hardware-accelerated GPU scheduling" in Windows, on by default on most Windows 11 PCs).
+- **Smooth on small PCs too.** The overlay keeps 60 pictures a second or more (or all that a slower screen can show), also while a small processor is busy writing your text, and draws nothing at all once it is closed.
+- **Fixed: a very slow PC could lose a long dictation.** In processor mode Ivy gave up after a fixed time, even when it was still writing.
+- **Fixed: the first key press after the X did nothing.** Closing a hands-free dictation with the X left Ivy waiting for it to end, so your next press was lost.
+- **Fixed: a new recording could lose its overlay** when an earlier dictation was cancelled just before.
+- **Fixed: a silent update could leave the old version in place** when Ivy's program file was still in use.
 - **Big round numbers are easier to read:** "two hundred seventy million" becomes 270 million and "fifty thousand" becomes 50k. Numbers up to 10,000, phone numbers and IDs stay as digits.
 - Your text is pasted first, and History is saved after that.
 - When Ivy moves to the CPU because a game needs the graphics card, the overlay now says "Ready · press Alt + Space again to dictate", with the keys drawn as keys.

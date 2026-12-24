@@ -7,11 +7,9 @@
 //! - Windows asks the user about the microphone for packaged apps; Ivy triggers that prompt at launch.
 //! The model ships inside the package next to the exe, so models_dir() finds it like a bundled install.
 
-#[cfg(windows)]
 const STARTUP_TASK: &str = "IvyStartup";
 
 /// True when running from an installed MSIX package (the Store build).
-#[cfg(windows)]
 pub fn is_packaged() -> bool {
     use std::sync::OnceLock;
     static PACKAGED: OnceLock<bool> = OnceLock::new();
@@ -25,15 +23,9 @@ pub fn is_packaged() -> bool {
     })
 }
 
-#[cfg(not(windows))]
-pub fn is_packaged() -> bool {
-    false
-}
-
 /// Turns the package's StartupTask on or off. Best-effort, like the Run-key path: a user who turned Ivy off in
 /// Task Manager > Startup apps (DisabledByUser) can only turn it back on there, and Windows won't let an app
 /// override that.
-#[cfg(windows)]
 pub fn set_startup_task(enabled: bool) {
     use windows::ApplicationModel::{StartupTask, StartupTaskState};
     // RequestEnableAsync is awaited with a blocking get(), so keep it off the UI thread.
@@ -57,7 +49,6 @@ pub fn set_startup_task(enabled: bool) {
 /// Store build: if Windows hasn't asked about the microphone yet, ask now. A packaged app gets Windows' own
 /// consent prompt; answered "No", dictation fails with E_ACCESSDENIED until the user flips Settings >
 /// Privacy & security > Microphone (lib.rs then says so and opens that page).
-#[cfg(windows)]
 pub fn request_microphone() {
     use windows::Security::Authorization::AppCapabilityAccess::{AppCapability, AppCapabilityAccessStatus};
     if !is_packaged() {
@@ -80,7 +71,6 @@ pub fn request_microphone() {
 }
 
 /// True when Windows started the package at sign-in through the StartupTask.
-#[cfg(windows)]
 pub fn launched_by_startup_task() -> bool {
     use windows::ApplicationModel::Activation::ActivationKind;
     use windows::ApplicationModel::AppInstance;
@@ -90,13 +80,7 @@ pub fn launched_by_startup_task() -> bool {
             .map_or(false, |k| k == ActivationKind::StartupTask)
 }
 
-#[cfg(not(windows))]
-pub fn launched_by_startup_task() -> bool {
-    false
-}
-
 /// Ivy Dictation's Store ID (Partner Center, reserved 2026-10-17).
-#[cfg(windows)]
 const STORE_PRODUCT_ID: &str = "9P420N80LXQJ";
 
 /// Opens Ivy's page in the Microsoft Store app (Settings > Updates in the Store build), where the user can see
@@ -104,7 +88,6 @@ const STORE_PRODUCT_ID: &str = "9P420N80LXQJ";
 #[tauri::command]
 pub fn open_store_page() {
     // ShellExecute, like a clicked link: handing this "?" URL to explorer.exe opened Documents instead.
-    #[cfg(windows)]
     unsafe {
         use windows::core::{w, HSTRING, PCWSTR};
         use windows::Win32::Foundation::HWND;
@@ -119,7 +102,6 @@ pub fn open_store_page() {
 #[tauri::command]
 pub fn open_support_page() {
     const URL: &str = "https://buymeacoffee.com/glow.co";
-    #[cfg(windows)]
     unsafe {
         use windows::core::{w, HSTRING, PCWSTR};
         use windows::Win32::Foundation::HWND;
@@ -127,10 +109,6 @@ pub fn open_support_page() {
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
         ShellExecuteW(HWND::default(), w!("open"), &HSTRING::from(URL), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
     }
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(URL).spawn();
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(URL).spawn();
 }
 
 /// Lets the Settings page swap "Check for updates" for a note that the Store updates Ivy.

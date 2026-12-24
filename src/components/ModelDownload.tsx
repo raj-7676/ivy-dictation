@@ -3,9 +3,9 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { AlertTriangle, CheckCircle2, Download, RefreshCw, ShieldCheck, VolumeX, WifiOff, X } from 'lucide-react';
+import { HoneyButton, HoneyFill } from './HoneyControls';
 import { IvyWordmark } from './IvyWordmark';
 import INTRO_VIDEO from '../assets/ivy-intro.mp4';
-import { IS_LINUX, IS_MAC, keyLabel } from '../utils/platform';
 import { INITIAL_SETTINGS } from '../defaults';
 
 // Ivy downloads its speech model itself on first start (src-tauri/src/model.rs); setup only copies it in for
@@ -26,18 +26,18 @@ export interface ModelStatus {
 const CHECKING: ModelStatus = { state: 'checking', done: 0, total: 0, speed: 0, message: '' };
 
 /** The backend's download status, live. Outside Tauri (a plain browser tab) it reports ready. */
-export function useModelStatus(): ModelStatus {
+export function useModelStatus(command = 'model_status', event = 'ivy://model-download'): ModelStatus {
   const [status, setStatus] = useState<ModelStatus>(CHECKING);
   useEffect(() => {
     let off: (() => void) | undefined;
     let gone = false;
     // Asked again whenever the window comes back, in case an event was missed while it was hidden.
     const ask = () =>
-      invoke<ModelStatus>('model_status')
+      invoke<ModelStatus>(command)
         .then(setStatus)
         .catch(() => setStatus({ ...CHECKING, state: 'ready' }));
     try {
-      listen<ModelStatus>('ivy://model-download', (e) => setStatus(e.payload))
+      listen<ModelStatus>(event, (e) => setStatus(e.payload))
         .then((f) => (gone ? f() : (off = f)))
         .catch(() => {});
       ask();
@@ -59,6 +59,25 @@ export const percent = (s: ModelStatus) => (s.total > 0 ? Math.floor((s.done * 1
 /** The model really isn't usable yet: the only states that show the download screen or banner. */
 export const needsDownload = (s: ModelStatus) =>
   s.state === 'missing' || s.state === 'downloading' || s.state === 'retrying' || s.state === 'verifying' || s.state === 'failed';
+
+/** The Grammar and Formal model (rewrite.rs): downloads only when asked. */
+export const RewriteModel: React.FC<{ offer?: string }> = ({ offer }) => {
+  const s = useModelStatus('rewrite_model_status', 'ivy://rewrite-download');
+  if (s.state === 'checking' || (offer && s.state === 'ready')) return null;
+  if (s.state === 'ready') return <span className="text-[13px] text-emerald-400">Ready</span>;
+  if (s.state === 'missing' || s.state === 'failed')
+    return (
+      <>
+        {s.state === 'failed' ? <span className="text-[12px] text-amber-300 max-w-[240px]">{s.message}</span> : offer && <span className="text-[14px] text-white/75">{offer}</span>}
+        <HoneyButton onClick={() => void invoke('download_rewrite_model')}>{s.state === 'failed' ? 'Try again' : 'Download 2.7 GB'}</HoneyButton>
+      </>
+    );
+  return (
+    <span className="text-[13px] tabular-nums text-white/75">
+      {s.state === 'verifying' ? 'Checking' : s.state === 'retrying' ? 'Reconnecting' : 'Downloading'} {percent(s)}%
+    </span>
+  );
+};
 
 const mb = (bytes: number) => Math.round(bytes / 1048576).toLocaleString();
 
@@ -105,9 +124,9 @@ export const ModelDownloadBanner: React.FC<{ hotkey: string }> = ({ hotkey }) =>
   if (status.state === 'ready') {
     return (
       <Shell tone="ok">
-        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+        <CheckCircle2 className="w-4 h-4 text-white shrink-0" />
         <span className="text-white/90 font-semibold">Speech model ready.</span>
-        <span className="text-white/60">Hold {keyLabel(hotkey || INITIAL_SETTINGS.hotkey)} anywhere and talk.</span>
+        <span className="text-white/60">Hold {hotkey || INITIAL_SETTINGS.hotkey} anywhere and talk.</span>
       </Shell>
     );
   }
@@ -117,14 +136,7 @@ export const ModelDownloadBanner: React.FC<{ hotkey: string }> = ({ hotkey }) =>
       <Shell tone="warn">
         <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
         <span className="flex-1 min-w-0 text-amber-200">{status.message}</span>
-        <button
-          type="button"
-          onClick={retry}
-          className="shrink-0 flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FF6B00]/25 hover:bg-[#FF6B00]/40 border border-[#FF6B00]/50 text-white font-semibold transition-colors"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          Retry
-        </button>
+        <HoneyButton onClick={retry}>Try again</HoneyButton>
       </Shell>
     );
   }
@@ -136,25 +148,20 @@ export const ModelDownloadBanner: React.FC<{ hotkey: string }> = ({ hotkey }) =>
       <div className="flex-1 min-w-0 flex flex-col gap-1.5">
         <div className="flex items-center gap-2 min-w-0">
           {verifying ? (
-            <ShieldCheck className="w-4 h-4 text-[#FFA133] shrink-0" />
+            <ShieldCheck className="w-4 h-4 text-white/80 shrink-0" />
           ) : retrying ? (
             <RefreshCw className="w-4 h-4 text-amber-300 shrink-0 animate-spin" />
           ) : (
-            <Download className="w-4 h-4 text-[#FFA133] shrink-0" />
+            <Download className="w-4 h-4 text-white/80 shrink-0" />
           )}
           <span className="text-white/90 font-semibold shrink-0">
             {verifying ? 'Checking the speech model' : 'Downloading Ivy’s speech model'}
           </span>
           <span className={`truncate ${retrying ? 'text-amber-200' : 'text-white/55'}`}>{detail(status)}</span>
         </div>
-        <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
-          <div
-            className="h-full rounded-full bg-[#FF6B00] transition-[width] duration-500 ease-out"
-            style={{ width: `${percent(status)}%` }}
-          />
-        </div>
+        <HoneyFill at={percent(status) / 100} />
         {!verifying && (
-          <span className="text-[10.5px] text-white/40">One time only, about 2.5 GB. After this Ivy works fully offline.</span>
+          <span className="text-[12px] text-white/60">One time only, about 2.5 GB. After this Ivy works fully offline.</span>
         )}
       </div>
     </Shell>
@@ -164,12 +171,12 @@ export const ModelDownloadBanner: React.FC<{ hotkey: string }> = ({ hotkey }) =>
 const Shell: React.FC<{ tone: 'busy' | 'warn' | 'ok'; children: React.ReactNode }> = ({ tone, children }) => (
   <div
     role="status"
-    className={`relative z-10 mx-4 mt-2 shrink-0 flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-xs border ${
+    className={`relative z-10 mx-4 mt-2 shrink-0 flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-[13px] border ${
       tone === 'warn'
         ? 'bg-amber-500/10 border-amber-500/25'
         : tone === 'ok'
-        ? 'bg-emerald-500/10 border-emerald-500/25'
-        : 'bg-[#FF6B00]/[0.07] border-[#FF6B00]/25'
+        ? 'bg-white/[0.045] border-transparent'
+        : 'bg-white/[0.045] border-transparent'
     }`}
   >
     {children}
@@ -198,30 +205,6 @@ export const IntroFilm: React.FC<{
   // effect below must not restart (it would leave and re-enter full screen each time).
   const doneRef = useRef(onDone);
   doneRef.current = onDone;
-  // Linux: WebKitGTK's video player can't open Ivy's own tauri:// address (it reported FormatError, so the film
-  // closed the moment it opened, on a tester's PC, 2026-10-10), but it plays the same file from memory.
-  const [src, setSrc] = useState<string | undefined>(IS_LINUX ? undefined : INTRO_VIDEO);
-  const playRef = useRef<() => void>(() => undefined);
-  useEffect(() => {
-    if (!IS_LINUX) return;
-    let url: string | undefined;
-    let gone = false;
-    fetch(INTRO_VIDEO)
-      .then((r) => r.blob())
-      .then((b) => {
-        if (gone) return;
-        url = URL.createObjectURL(b);
-        setSrc(url);
-      })
-      .catch(() => !gone && doneRef.current());
-    return () => {
-      gone = true;
-      if (url) URL.revokeObjectURL(url);
-    };
-  }, []);
-  useEffect(() => {
-    if (IS_LINUX && src) playRef.current();
-  }, [src]);
   useEffect(() => {
     const v = ref.current;
     if (!v) return;
@@ -237,7 +220,6 @@ export const IntroFilm: React.FC<{
         setMuted(true);
         return v.play().catch(() => undefined);
       });
-    playRef.current = play;
     onPlaying(true);
     win?.setFullscreen(true).catch(() => undefined);
     if (v.src) play();
@@ -283,11 +265,11 @@ export const IntroFilm: React.FC<{
   const ready = status?.state === 'ready';
   return (
     <div className="fixed inset-0 z-[80] bg-black flex items-center justify-center select-none" onContextMenu={(e) => e.preventDefault()}>
-      {/* A system that can't decode the film (a Linux without an H.264 decoder for GStreamer) moves on rather
+      {/* A system that can't decode the film moves on rather
           than holding a black screen that can't be skipped on first start. */}
       <video
         ref={ref}
-        src={src}
+        src={INTRO_VIDEO}
         playsInline
         preload="auto"
         disablePictureInPicture
@@ -310,7 +292,7 @@ export const IntroFilm: React.FC<{
           type="button"
           onClick={onDone}
           title="Close (Esc)"
-          className="absolute top-5 right-5 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/60 hover:bg-black/80 border border-white/15 text-white/80 text-xs font-semibold"
+          className="absolute top-5 right-5 flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/60 hover:bg-black/80 border border-white/15 text-white/80 text-[13px] font-semibold"
         >
           <X className="w-3.5 h-3.5" />
           Close
@@ -318,11 +300,11 @@ export const IntroFilm: React.FC<{
       )}
       {status && (
         <>
-          <div className="absolute left-4 bottom-3 text-[11px] font-medium text-white/50">
+          <div className="absolute left-4 bottom-3 text-[12px] font-medium text-white/70">
             {ready ? 'Speech model downloaded' : `Downloading Ivy's speech model · ${percent(status)}%`}
           </div>
           <div className="absolute left-0 right-0 bottom-0 h-[3px] bg-white/10">
-            <div className="h-full bg-[#FF6B00] transition-[width] duration-500" style={{ width: `${ready ? 100 : percent(status)}%` }} />
+            <div className="h-full bg-[#ff9220] transition-[width] duration-500" style={{ width: `${ready ? 100 : percent(status)}%` }} />
           </div>
         </>
       )}
@@ -348,19 +330,14 @@ export const ModelDownloadScreen: React.FC<{
   const starting = status.state === 'missing' || status.total === 0;
   return (
     <div className="relative flex-1 flex flex-col items-center justify-center px-6 py-6 overflow-y-auto">
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute top-12 left-1/2 -translate-x-1/2 w-[600px] h-[350px] rounded-full blur-[110px] opacity-25"
-        style={{ background: 'radial-gradient(circle, rgba(255, 107, 0, 0.7) 0%, transparent 70%)' }}
-      />
       {launchDone && !filmDone && <IntroFilm status={status} onPlaying={onIntroPlaying} onDone={() => setFilmDone(true)} />}
       <div className="relative w-full max-w-xl flex flex-col items-center gap-7">
-        <IvyWordmark height={40} glow />
+        <IvyWordmark height={40} glow={false} />
         <div className="text-center flex flex-col gap-2">
-          <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-white" style={{ fontFamily: 'Syne, sans-serif' }}>
+          <h1 className="text-[28px] leading-tight font-semibold tracking-tight text-white">
             {failed ? 'Download stopped' : ready ? 'Ivy is ready' : verifying ? 'Almost ready' : 'Getting Ivy ready'}
           </h1>
-          <p className="text-sm text-white/60 max-w-md">
+          <p className="text-[16px] leading-snug text-white/80 max-w-lg text-balance">
             {failed
               ? 'Ivy couldn’t finish downloading its speech model. What it already has is kept.'
               : ready
@@ -371,12 +348,7 @@ export const ModelDownloadScreen: React.FC<{
 
         <div
           role="status"
-          className="w-full rounded-3xl p-6 border flex flex-col gap-3"
-          style={{
-            background: 'linear-gradient(160deg, rgba(28, 20, 38, 0.85) 0%, rgba(12, 9, 18, 0.92) 100%)',
-            borderColor: failed || retrying ? 'rgba(245, 158, 11, 0.3)' : 'rgba(255, 107, 0, 0.25)',
-            boxShadow: '0 25px 60px -15px rgba(0,0,0,0.85), 0 0 35px rgba(255,107,0,0.12)',
-          }}
+          className="w-full rounded-2xl p-6 bg-white/[0.045] flex flex-col gap-4"
         >
           <div className="flex items-center gap-2.5 text-sm">
             {failed ? (
@@ -384,44 +356,32 @@ export const ModelDownloadScreen: React.FC<{
             ) : retrying ? (
               <RefreshCw className="w-4 h-4 text-amber-300 shrink-0 animate-spin" />
             ) : verifying ? (
-              <ShieldCheck className="w-4 h-4 text-[#FFA133] shrink-0" />
+              <ShieldCheck className="w-4 h-4 text-white/80 shrink-0" />
             ) : ready ? (
-              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <CheckCircle2 className="w-4 h-4 text-white shrink-0" />
             ) : (
-              <Download className="w-4 h-4 text-[#FFA133] shrink-0" />
+              <Download className="w-4 h-4 text-white/80 shrink-0" />
             )}
             <span className="font-semibold text-white/90">
               {failed ? 'Not downloaded' : ready ? 'Downloaded' : verifying ? 'Checking the download' : starting ? 'Starting' : `${percent(status)}%`}
             </span>
             {!failed && !starting && !ready && (
-              <span className={`ml-auto text-xs truncate ${retrying ? 'text-amber-200' : 'text-white/55'}`}>{detail(status)}</span>
+              <span className={`ml-auto text-[13px] truncate ${retrying ? 'text-amber-200' : 'text-white/55'}`}>{detail(status)}</span>
             )}
           </div>
-          <div className="h-2 rounded-full bg-white/[0.08] overflow-hidden">
-            <div
-              className={`h-full rounded-full transition-[width] duration-500 ease-out ${failed ? 'bg-amber-500/60' : 'bg-[#FF6B00]'}`}
-              style={{ width: `${percent(status)}%`, boxShadow: failed ? undefined : '0 0 12px rgba(255, 107, 0, 0.6)' }}
-            />
-          </div>
+          <HoneyFill at={ready ? 1 : percent(status) / 100} />
           {failed && (
             <div className="flex items-center gap-3 pt-1">
-              <span className="flex-1 text-xs text-amber-200/90">{status.message}</span>
-              <button
-                type="button"
-                onClick={retry}
-                className="shrink-0 flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#FF6B00] hover:bg-[#FF7A1A] text-white text-sm font-semibold transition-colors shadow-[0_0_20px_rgba(255,107,0,0.4)]"
-              >
-                <RefreshCw className="w-4 h-4" />
-                Retry
-              </button>
+              <span className="flex-1 text-[13px] text-amber-200/90">{status.message}</span>
+              <HoneyButton onClick={retry}>Try again</HoneyButton>
             </div>
           )}
         </div>
 
         {!failed && !ready && (
-          <p className="text-xs text-white/40 text-center max-w-md">
+          <p className="text-[13px] leading-relaxed text-white/60 text-center max-w-md">
             Setup opens by itself when the download is done. You can close this window meanwhile: Ivy keeps
-            downloading {IS_MAC ? 'from the menu bar' : IS_LINUX ? 'in the background' : 'from the tray'} and comes back when it is ready.
+            downloading from the tray and comes back when it is ready.
           </p>
         )}
       </div>

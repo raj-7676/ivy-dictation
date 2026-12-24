@@ -71,6 +71,10 @@
   RMDir /r "$INSTDIR\models\ivy-lite\ivy-lite-Q8_0.gguf.parts"
   RMDir /r "$INSTDIR\models\ivy-lite\mmproj-ivy-lite-f16.gguf.parts"
   RMDir "$INSTDIR\models\ivy-lite"
+  Delete "$INSTDIR\models\ivy-rewrite\ivy-rewrite-Q4_K_M.gguf"
+  Delete "$INSTDIR\models\ivy-rewrite\*.part"
+  Delete "$INSTDIR\models\ivy-rewrite\*.pieces"
+  RMDir "$INSTDIR\models\ivy-rewrite"
   RMDir "$INSTDIR\models"
   ivy_keep_model:
 !macroend

@@ -1,13 +1,13 @@
 import { Component, ErrorInfo, ReactNode, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
+import '@fontsource/gabarito/latin-400.css';
+import '@fontsource/gabarito/latin-500.css';
+import '@fontsource/gabarito/latin-600.css';
+import '@fontsource/unbounded/latin-600.css';
 import './index.css';
 import { soundEngine } from './utils/audio';
-import { IS_LINUX } from './utils/platform';
 
-// Linux: WebKitGTK draws form controls (the Pause menu's minutes/hours, number boxes) in its light style unless the
-// page says it's dark, which left white text on a white box (a tester's PC, 2026-10-10).
-if (IS_LINUX) document.documentElement.style.colorScheme = 'dark';
 
 interface Props {
   children: ReactNode;
@@ -35,10 +35,10 @@ class RootErrorBoundary extends Component<Props, State> {
   public render() {
     if (this.state.hasError) {
       return (
-        <div className="flex flex-col items-center justify-center h-screen w-screen bg-[#0a080e] text-white p-6 select-none font-sans">
+        <div className="flex flex-col items-center justify-center h-screen w-screen bg-[#110f0d] text-white p-6 select-none font-sans">
           <div className="max-w-md w-full bg-white/[0.05] border border-white/10 rounded-2xl p-6 text-center space-y-4 shadow-2xl">
             <h2 className="text-base font-semibold text-amber-400">Something went wrong</h2>
-            <p className="text-xs text-white/60 font-mono break-words bg-black/40 p-3 rounded-lg border border-white/5">
+            <p className="text-xs text-white/60 break-words bg-black/40 p-3 rounded-lg border border-white/5">
               {this.state.error?.message || 'An unexpected error occurred.'}
             </p>
             <button
@@ -46,7 +46,7 @@ class RootErrorBoundary extends Component<Props, State> {
                 sessionStorage.clear();
                 window.location.reload();
               }}
-              className="px-4 py-2 text-xs font-medium rounded-xl bg-orange-500 hover:bg-orange-600 text-white transition-colors"
+              className="px-5 h-10 text-[13px] font-semibold rounded-full bg-[#ff9220] text-[#1f0b00] transition-colors"
             >
               Restart Ivy
             </button>

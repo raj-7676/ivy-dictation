@@ -10,13 +10,28 @@ use llama_cpp_2::model::LlamaModel;
 
 static GLOBAL_BACKEND: OnceLock<Arc<LlamaBackend>> = OnceLock::new();
 
-fn get_or_init_backend() -> Result<Arc<LlamaBackend>, String> {
+pub(crate) fn get_or_init_backend() -> Result<Arc<LlamaBackend>, String> {
     if let Some(backend) = GLOBAL_BACKEND.get() {
         return Ok(backend.clone());
     }
+    small_memory_blocks();
     let backend = Arc::new(LlamaBackend::init().map_err(|e| format!("llama backend init failed: {e}"))?);
     let _ = GLOBAL_BACKEND.set(backend.clone());
     Ok(GLOBAL_BACKEND.get().unwrap().clone())
+}
+
+/// llama.cpp asks for graphics memory in blocks of 1 GB. With the speech and the rewrite model both loaded, the driver
+/// put one of those blocks in ordinary memory although the card had 1.2 GB free, and every rewrite took 2.5 s instead
+/// of 0.27 s (RTX 4060 8 GB, 2026-12-24). And while a block is being taken the whole screen stands still: 60 to 270 ms
+/// for each 256 MB, one late picture or none with 16 MB. llama.cpp reads the setting with the
+/// C runtime's `getenv`, which doesn't see `std::env::set_var`.
+fn small_memory_blocks() {
+    extern "C" {
+        fn _putenv_s(name: *const c_char, value: *const c_char) -> i32;
+    }
+    if std::env::var_os("GGML_VK_SUBALLOCATION_BLOCK_SIZE").is_none() {
+        unsafe { _putenv_s(c"GGML_VK_SUBALLOCATION_BLOCK_SIZE".as_ptr(), c"16777216".as_ptr()) };
+    }
 }
 
 const LITE_DIR: &str = "ivy-lite";
@@ -52,6 +67,12 @@ impl Drop for LiteEngine {
             }
         }
     }
+}
+
+/// Processor threads for a model: one per core, at most 8. IVY_THREADS overrides it, to try Ivy as a weaker PC would run it.
+pub(crate) fn threads() -> i32 {
+    let asked = std::env::var("IVY_THREADS").ok().and_then(|v| v.parse::<i32>().ok()).filter(|&t| t > 0);
+    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() as i32).min(8))
 }
 
 type CachedEngine = (bool, Arc<LiteEngine>);
@@ -122,11 +143,12 @@ impl LiteEngine {
         }
 
         crate::live::opt_out_of_power_throttling();
+        crate::live::let_the_screen_go_first();
         let backend = get_or_init_backend()?;
         let mparams = LlamaModelParams::default().with_n_gpu_layers(if is_cpu_mode { 0 } else { 99 });
         // With no layers on it, llama.cpp still sent the prompt's large operations to the graphics card
-        // (op_offload) and kept a 645 MB compute buffer there in CPU mode (Linux tester's PC, 2026-10-11; the same
-        // on Windows: after the GPU-busy switch Task Manager still showed Ivy on the GPU, 2026-11-01). An empty
+        // (op_offload) and kept a 645 MB compute buffer there in CPU mode (after the GPU-busy switch Task Manager
+        // still showed Ivy on the GPU, 2026-11-01). An empty
         // device list keeps CPU mode off the graphics card, as Settings says.
         let mparams = if is_cpu_mode { mparams.with_devices(&[]).map_err(|e| e.to_string())? } else { mparams };
         let model = LlamaModel::load_from_file(&backend, &model_path, &mparams)
@@ -137,9 +159,7 @@ impl LiteEngine {
         let mmproj_cstr = CString::new(mmproj_path.to_str().ok_or("invalid mmproj path")?)
             .map_err(|e| e.to_string())?;
 
-        let threads = std::cmp::min(std::thread::available_parallelism().map_or(4, |n| n.get() as i32), 8);
-        // IVY_THREADS overrides the thread count (regression tests emulate weaker CPUs with it).
-        let threads = std::env::var("IVY_THREADS").ok().and_then(|v| v.parse::<i32>().ok()).filter(|&t| t > 0).unwrap_or(threads);
+        let threads = threads();
         let mut mtmd_params = unsafe { llama_cpp_sys_2::mtmd_context_params_default() };
         mtmd_params.use_gpu = !is_cpu_mode;
         mtmd_params.print_timings = false;
@@ -156,6 +176,9 @@ impl LiteEngine {
         cparams.n_ctx = 4096;
         cparams.n_batch = 1024;
         cparams.n_ubatch = 512;
+        // Room for the outputs live.rs reads. The default keeps room for 512 (hundreds of MB of graphics memory), and
+        // then the rewrite model doesn't fit beside this one on an 8 GB card.
+        cparams.n_outputs_max = (crate::live::MAX_PROPOSE + 1) as u32;
         cparams.n_threads = threads;
         cparams.n_threads_batch = threads;
         // Live reading (live.rs) writes its draft in a second sequence that shares the audio's memory cells.
@@ -516,8 +539,7 @@ mod tests {
         assert!(matches >= 57, "Expected at least 57/60 matches, got {matches}/{total}");
     }
 
-    /// The same speech gives the same text on every backend Ivy ships: Vulkan and CPU on Windows and Linux, Metal on a Mac
-    /// (IVY.md §19; a backend can hear differently, as llama.cpp's Voxtral pooling once did). The expected text
+    /// The same speech gives the same text on both backends Ivy ships, Vulkan and CPU (IVY.md §19; a backend can hear differently, as llama.cpp's Voxtral pooling once did). The expected text
     /// is the Windows build's output. Needs the model files:
     /// `IVY_MODELS_DIR=<folder holding ivy-lite/> cargo test --lib model_matches_reference -- --ignored --nocapture`
     #[test]
@@ -529,20 +551,11 @@ mod tests {
         assert!(models_dir.join(LITE_DIR).join(MODEL_NAME).exists(), "no model under {}", models_dir.display());
         let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures");
         let cases = [("sample.wav", REFERENCE_SAMPLE), ("real_speech_sample.wav", REFERENCE_REAL_SPEECH)];
-        // Every CPU run must match. A Mac's GPU result is only reported unless IVY_REQUIRE_METAL is set: GitHub's
-        // virtual Macs have a paravirtual GPU of the Apple5 family, without the simdgroup operations every real
-        // Apple-silicon GPU has (Apple7 and later), and llama.cpp's fallback kernels for it write "!!!!" (with or
-        // without flash attention, 2026-10-10). The app checks for that itself and falls back to the CPU, lib.rs
-        // `gpu_check`.
-        let require_gpu = cfg!(not(target_os = "macos")) || std::env::var_os("IVY_REQUIRE_METAL").is_some();
         let devices = llama_cpp_2::list_llama_ggml_backend_devices();
         for d in &devices {
             println!("device: {} {} ({:?}, {} MB)", d.backend, d.description, d.device_type, d.memory_total >> 20);
         }
-        // No GPU at all (GitHub's Linux runners): only the CPU can be checked. llama.cpp leaves software Vulkan
-        // (Mesa's llvmpipe) out unless GGML_VK_VISIBLE_DEVICES forces it, and its own CI runs only small operation
-        // tests there, never a model: llvmpipe emulates a GPU on the CPU, and 120 s didn't cover one 3 s clip
-        // (2026-10-10).
+        // No GPU at all: only the CPU can be checked.
         let has_gpu = devices
             .iter()
             .any(|d| matches!(d.device_type, llama_cpp_2::LlamaBackendDeviceType::Gpu | llama_cpp_2::LlamaBackendDeviceType::IntegratedGpu));
@@ -554,18 +567,14 @@ mod tests {
             unload_engine();
             let t = Instant::now();
             let eng = engine(&models_dir, cpu).expect("the model loads");
-            let backend = if cpu { "CPU" } else if cfg!(target_os = "macos") { "Metal" } else { "Vulkan" };
+            let backend = if cpu { "CPU" } else { "Vulkan" };
             println!("{backend}: model loaded in {} ms", t.elapsed().as_millis());
             for (file, expected) in cases {
                 let samples = read_wav(&fixtures.join(file));
                 let t = Instant::now();
                 let text = eng.transcribe(&samples, &[], Duration::from_secs(120)).expect("transcribes");
                 println!("{backend} {file}: {text:?} in {} ms", t.elapsed().as_millis());
-                if cpu || require_gpu {
-                    assert_eq!(text.trim(), expected, "{backend} heard {file} differently");
-                } else if text.trim() != expected {
-                    println!("{backend} differs from the reference (reported, not asserted)");
-                }
+                assert_eq!(text.trim(), expected, "{backend} heard {file} differently");
             }
         }
         unload_engine();
@@ -643,7 +652,6 @@ mod tests {
         let clip_30s = make_clip(30);
 
         fn get_mem_mb() -> (u64, u64) {
-            #[cfg(windows)]
             {
                 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
                 use windows::Win32::System::Threading::GetCurrentProcess;

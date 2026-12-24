@@ -1,5 +1,3 @@
-export type TonePreset = 'Casual' | 'Standard' | 'Professional';
-
 export interface DictationSession {
   id: string;
   preview: string;
@@ -10,7 +8,6 @@ export interface DictationSession {
   createdAt: number;
   duration: string;
   durationSec: number;
-  tonePreset: TonePreset;
   appTarget: string;
   wordsCount: number;
   audioDuration: number;
@@ -22,9 +19,12 @@ export interface DictationSession {
   title?: string;
 }
 
-export type ScreenState = 'home' | 'history' | 'dictionary' | 'tone' | 'settings' | 'first-run';
+export type ScreenState = 'home' | 'history' | 'dictionary' | 'settings' | 'first-run';
 
-export type CapsuleMode = 'idle' | 'recording' | 'transcribing' | 'pasted' | 'failed' | 'launched' | 'manual-pasted' | 'touch-up' | 'notice';
+export type CapsuleMode = 'idle' | 'recording' | 'transcribing' | 'pasted' | 'failed' | 'launched' | 'manual-pasted' | 'tone' | 'notice';
+
+/** The versions of a dictation the overlay's slider switches between, right after a paste. */
+export type TextTone = 'original' | 'grammar' | 'formal';
 
 export type HardwareMode = 'gpu' | 'cpu';
 
@@ -44,9 +44,6 @@ export interface HardwareStatus {
 
 export interface SettingsConfig {
   hotkey: string;
-  /** The mode clicked on the Tone screen: used for every app not added to a mode's list. */
-  activeTonePreset: TonePreset;
-  presetApps: Record<TonePreset, string[]>;
   personalDictionary: string[];
   /** Say the trigger on its own and Ivy types the text instead. */
   snippets: { trigger: string; text: string }[];

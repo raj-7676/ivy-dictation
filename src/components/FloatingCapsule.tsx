@@ -1,545 +1,330 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { motion, AnimatePresence } from 'motion/react';
-import { AlertTriangle, Check, ExternalLink, Mic, RefreshCw, Wand2, X } from 'lucide-react';
-import { CapsuleMode, TonePreset } from '../types';
-import { IS_LINUX } from '../utils/platform';
+import { listen } from '@tauri-apps/api/event';
+import { motion } from 'motion/react';
+import { ExternalLink, RefreshCw, X } from 'lucide-react';
+import { CapsuleMode, TextTone } from '../types';
+import { Honey, HoneyScene } from '../honey';
 
-/** How a long capsule message fits: one line cut short, or on Linux up to two lines (see the pasted message). */
-const MESSAGE_FIT = IS_LINUX ? 'leading-tight line-clamp-2' : 'truncate';
+/** What stands in the drop next to a message: a tick, a warning, Ivy's dot, or a countdown number. */
+export type BadgeIcon = 'tick' | 'alert' | 'dot' | '1' | '2' | '3';
 
 interface FloatingCapsuleProps {
   mode: CapsuleMode;
-  activeTone: TonePreset;
+  /** Which dictation this is: the clock starts again with each. */
+  take?: number;
   activeApp: string;
   /** Set while a double-tap has locked the recording on: the key that finishes it. */
   handsFreeKey?: string;
-  /** Real Ctrl+V happened vs. clipboard-only fallback — never claim "Pasted"
-   *  when this is false (Yash: no gimmicks, don't claim what didn't happen). */
+  /** Real Ctrl+V happened vs. held back: never claim "Pasted" when this is false. */
   pasted?: boolean;
-  /** Whether the last failure has a saved recording it can retry against —
-   *  false means literal silence, nothing to retry ("Didn't hear anything"). */
+  /** Whether the last failure has a saved recording it can retry against (false: literal silence). */
   canRetry?: boolean;
-  /** Real, user-remappable shortcut for pasting a held-back transcript —
-   *  shown so the "no text field found" message tells the user something
-   *  they can actually act on. */
+  /** The shortcut that pastes a held-back transcript. */
   manualPasteHotkey: string;
-  /** Where the optional Touch Up click currently stands — only meaningful
-   *  while `mode === 'touch-up'`. */
-  touchUpStatus?: 'offer' | 'loading' | 'done' | 'clean' | 'error';
-  /** Text for `mode === 'notice'` (GPU too busy, speech model not ready). */
-  notice?: string;
-  /** The dictation key's label ("Alt + Space"): drawn as keycaps in the "Ready" notice. */
+  /** The version of the text that is in the app now, and the one being written (null: none). */
+  tone: TextTone;
+  writing: TextTone | null;
+  notice?: { text: string; icon: BadgeIcon };
+  /** The dictation key ("Alt + Space"), drawn as keycaps in the "Ready" notice. */
   dictationKey?: string;
   onRetry?: () => void;
+  /** Shows a "Download" button in the notice. */
+  onDownload?: () => void;
   onCancel?: () => void;
-  onTouchUp?: () => void;
+  onTone?: (tone: TextTone) => void;
+  /** The pointer is over the slider: it stays open. */
+  onHold?: (held: boolean) => void;
 }
 
-const BAR_COUNT = 18;
-const ENVELOPE = Array.from({ length: BAR_COUNT }, (_, i) => {
-  const t = i / (BAR_COUNT - 1);
-  return 0.25 + Math.sin(t * Math.PI) * 0.8;
-});
+const W = 440; // the window (lib.rs spawn_capsule_window)
+const TOP = 14; // room above the pill for droplets
+const H = 54;
+const TALL = 78; // while listening: honey over the whole width, the time and the app below it (Yash, 2026-12-24)
+const TONES: { id: TextTone; label: string }[] = [
+  { id: 'original', label: 'Original' },
+  { id: 'grammar', label: 'Grammar' },
+  { id: 'formal', label: 'Formal' },
+];
+const column = (i: number) => W / 2 + (i - 1) * 118;
+const EASE = [0.23, 1, 0.32, 1] as const;
 
-// Purely presentational — CapsuleWindow.tsx owns the real state machine,
-// driven by the real Alt+Space hotkey and the real
-// transcribe→cleanup→paste pipeline in Rust. This component has no
-// simulated audio or transcript, only the recording elapsed-time display
-// and decorative waveform motion.
-//
-// Compact single-row pill (Yash: the previous 470x116 center-bottom card
-// read as "large" and "in the middle of the screen") — layout and the
-// two-mode soundwave (organic while listening, a traveling wave while
-// transcribing) are ported from Friday's own Dynamic Island dictation
-// pill, `jarvis_v2/friday-ui/src/dynamic-island/DynamicIsland.tsx`.
+const clock = (s: number) => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+
+const Icon: React.FC<{ icon: BadgeIcon }> = ({ icon }) => {
+  if (icon === 'dot') return <span className="w-2 h-2 rounded-full bg-[#1f0b00]" />;
+  if (icon !== 'tick' && icon !== 'alert') return <span className="text-[14px] font-semibold leading-none tabular-nums">{icon}</span>;
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+      <motion.path
+        d={icon === 'tick' ? 'M3 8.6 6.6 12 13 4.6' : 'M8 3v5.4M8 12.4v.1'}
+        initial={{ pathLength: 0 }}
+        animate={{ pathLength: 1 }}
+        transition={{ duration: 0.22, delay: 0.12, ease: EASE }}
+      />
+    </svg>
+  );
+};
+
+// Purely presentational: CapsuleWindow.tsx owns the state machine, driven by real events from Rust. The pill and the
+// honey are one WebGL canvas (honey.ts) that lives as long as the window; the text and buttons lie over it.
 export const FloatingCapsule: React.FC<FloatingCapsuleProps> = ({
   mode,
-  activeTone,
+  take,
   activeApp,
   handsFreeKey,
-  dictationKey,
   pasted = true,
   canRetry,
   manualPasteHotkey,
-  touchUpStatus = 'offer',
-  notice = '',
+  tone,
+  writing,
+  notice,
+  dictationKey,
   onRetry,
+  onDownload,
   onCancel,
-  onTouchUp,
+  onTone,
+  onHold,
 }) => {
-  const [elapsedSec, setElapsedSec] = useState(0);
-  // State, not a plain ref: `AnimatePresence mode="wait"` delays mounting
-  // the incoming child (e.g. the 'transcribing' canvas) until the outgoing
-  // one (e.g. 'recording') finishes its exit animation, ~150ms later. A
-  // plain ref read inside the draw effect below (which fires on the
-  // render where `mode` changes) would still point at the *old*,
-  // about-to-unmount canvas at that moment — the new canvas mounting
-  // later never re-triggers the effect (its deps don't include the DOM
-  // node), so the waveform stayed blank for the entire 'transcribing'
-  // state, every time. A callback ref updates this state exactly when a
-  // canvas element actually mounts, which the effect below is keyed on.
-  const [waveformCanvas, setWaveformCanvas] = useState<HTMLCanvasElement | null>(null);
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const honey = useRef<Honey | null>(null);
+  const row = useRef<HTMLDivElement>(null);
+  const uncover = useRef(() => {});
+  const [drawn, setDrawn] = useState(true); // false: no WebGL, a plain drop instead
+  const [rowWidth, setRowWidth] = useState(0);
+  const [seconds, setSeconds] = useState(0);
 
-  useEffect(() => {
-    if (mode !== 'recording') {
-      setElapsedSec(0);
-      return;
+  useLayoutEffect(() => {
+    const h = new Honey(canvas.current!, setDrawn, { onDraw: () => uncover.current() });
+    honey.current = h;
+    // The recording's own level, so the ribbon only moves when Ivy really hears something.
+    let off: (() => void) | undefined;
+    try {
+      listen<number>('ivy://mic-level', (e) => h.level(e.payload)).then((f) => (off = f)).catch(() => {});
+    } catch {
+      /* no Tauri host */
     }
+    return () => {
+      off?.();
+      h.destroy();
+      honey.current = null;
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    setSeconds(0); // before anything is painted, or the last clock shows for a moment
+    if (mode !== 'recording' && mode !== 'transcribing') return;
     const start = Date.now();
-    const timer = setInterval(() => setElapsedSec(Math.floor((Date.now() - start) / 1000)), 1000);
+    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - start) / 1000)), 250);
     return () => clearInterval(timer);
+  }, [mode, take]);
+
+  // A message with an icon in the drop, or null for the states with their own layout.
+  const badge: { icon: BadgeIcon; text: React.ReactNode } | null =
+    mode === 'pasted' || mode === 'manual-pasted'
+      ? pasted
+        ? { icon: 'tick', text: activeApp ? `Pasted to ${activeApp}` : 'Pasted' }
+        : mode === 'manual-pasted'
+        ? { icon: 'alert', text: "Couldn't paste there, copied instead" }
+        : { icon: 'alert', text: `Couldn't paste automatically. Press ${manualPasteHotkey} to paste it` }
+      : mode === 'launched'
+      ? { icon: 'dot', text: 'Ivy is running in the background' }
+      : mode === 'failed'
+      ? { icon: 'alert', text: canRetry ? 'Audio saved safely' : "Didn't hear anything" }
+      : mode === 'notice' && notice
+      ? {
+          icon: notice.icon,
+          text:
+            notice.icon === 'tick' && dictationKey ? (
+              // The key as real keycaps, so "Alt + Space" can't be misread as the Alt + V paste hint (Yash, 2026-11-05).
+              <span className="flex items-center gap-1.5">
+                Ready. Press
+                {dictationKey.split(' + ').map((k) => (
+                  <kbd key={k} className="h-[19px] px-1.5 flex items-center rounded-[5px] bg-white/[0.14] font-sans text-[11px] font-semibold leading-none">
+                    {k}
+                  </kbd>
+                ))}
+                again to dictate
+              </span>
+            ) : (
+              notice.text
+            ),
+        }
+      : null;
+
+  useLayoutEffect(() => setRowWidth(row.current?.offsetWidth ?? 0));
+
+  const width = badge ? 48 + rowWidth + 20 : mode === 'tone' ? 378 : 360;
+  const left = (W - width) / 2;
+  const right = left + width;
+  const at = TONES.findIndex((t) => t.id === (writing ?? tone));
+  const listening = mode === 'recording' || mode === 'transcribing';
+  const scene: HoneyScene | null =
+    mode === 'idle'
+      ? null
+      : badge
+      ? { pill: [width, H], kind: 'drop', x: left + 24, half: 14, high: 14 }
+      : mode === 'tone'
+      ? { pill: [width, H + 4], kind: 'drop', x: column(at), half: 49, high: 20, busy: !!writing, words: TONES.map((t, i) => ({ text: t.label, x: column(i) })) }
+      : { pill: [width, TALL], kind: mode === 'recording' ? 'voice' : 'work', x: W / 2, half: width / 2 - (mode === 'recording' ? 26 : 62) };
+  // A message appears only where the honey has already rolled past, never on top of it.
+  uncover.current = () => {
+    const covered = (honey.current?.span()[1] ?? 0) + 4 - (left + 48);
+    if (row.current) row.current.style.clipPath = drawn && covered > 0 ? `inset(-8px -8px -8px ${covered}px)` : 'none';
+  };
+  const key = JSON.stringify(scene);
+  useLayoutEffect(() => {
+    if (!badge || rowWidth) honey.current?.scene(scene);
+    uncover.current();
+  }, [key]);
+
+  // The new text is in: a splash.
+  const wrote = useRef(writing);
+  useEffect(() => {
+    if (wrote.current && !writing && wrote.current === tone) honey.current?.splash();
+    wrote.current = writing;
+  }, [writing, tone]);
+
+  const nearest = (x: number) => Math.max(0, Math.min(2, Math.round((x - W / 2) / 118) + 1));
+  const drag = useRef<{ from: number; moved: boolean } | null>(null);
+  // The slider went away while its drop was held: nobody would let go of it.
+  useLayoutEffect(() => {
+    if (mode === 'tone' || !drag.current) return;
+    drag.current = null;
+    honey.current?.drag(null);
   }, [mode]);
 
-  useEffect(() => {
-    if (mode !== 'recording' && mode !== 'transcribing') return;
-    const canvas = waveformCanvas;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    // Backing store at the screen's real pixel density: an 80x24 bitmap stretched to 125-150% Windows
-    // scaling looked blurry (Yash, 2026-10-07). Drawing stays in CSS pixels through the transform.
-    const w = canvas.clientWidth || 80;
-    const h = canvas.clientHeight || 24;
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    const params = Array.from({ length: BAR_COUNT }).map(() => ({
-      freq1: 4.8 + Math.random() * 4,
-      freq2: 10.5 + Math.random() * 4,
-      phase1: Math.random() * Math.PI * 2,
-      phase2: Math.random() * Math.PI * 2,
-      depth: 0.25 + Math.random() * 0.2,
-    }));
-
-    let animId: number;
-    const startTime = performance.now();
-
-    const render = (now: number) => {
-      const elapsed = (now - startTime) / 1000;
-      ctx.clearRect(0, 0, w, h);
-      const barWidth = 2.5;
-      // 18 bars needed 96px at gap=3 (18*2.5 + 17*3) but the canvas is
-      // only 80px wide, so the outer bars drew off-canvas and the wave
-      // looked abruptly cut off instead of tapering. gap=2 fits in 79px.
-      const gap = 2;
-      const totalWidth = BAR_COUNT * barWidth + (BAR_COUNT - 1) * gap;
-      const startX = (w - totalWidth) / 2;
-
-      for (let i = 0; i < BAR_COUNT; i++) {
-        const p = params[i];
-        const envelope = ENVELOPE[i] ?? 0.6;
-        let amp: number;
-        if (mode === 'recording') {
-          const wave1 = Math.sin(elapsed * p.freq1 + p.phase1);
-          const wave2 = Math.cos(elapsed * p.freq2 + p.phase2) * 0.45;
-          const organic = Math.max(0.18, 1 + (wave1 + wave2) * p.depth);
-          amp = envelope * organic;
-        } else {
-          // Transcribing: a smooth traveling wave sweeping across the bars,
-          // not a live audio reading — Friday's own dictation-pill pattern
-          // for "the system is working on it", ported verbatim.
-          const travel = Math.sin(elapsed * 7.5 - i * 0.52);
-          const pulse = (travel + 1) * 0.5;
-          amp = (0.22 + pulse * 0.72) * envelope;
-        }
-
-        const minH = 3;
-        const maxH = h - 4;
-        const barHeight = Math.max(minH, Math.min(maxH, minH + amp * (maxH - minH)));
-        const x = startX + i * (barWidth + gap);
-        const y = (h - barHeight) / 2;
-
-        const grad = ctx.createLinearGradient(0, y, 0, y + barHeight);
-        grad.addColorStop(0, '#ffffff');
-        grad.addColorStop(0.35, '#E59530');
-        grad.addColorStop(1, 'rgba(229, 149, 48, 0.75)');
-
-        ctx.save();
-        ctx.shadowColor = '#E59530';
-        ctx.shadowBlur = (barHeight > 6 ? 5 : 2) * dpr; // shadowBlur ignores the transform
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.roundRect(x, y, barWidth, barHeight, barWidth / 2);
-        ctx.fill();
-        ctx.restore();
-      }
-
-      animId = requestAnimationFrame(render);
-    };
-
-    animId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(animId);
-  }, [mode, waveformCanvas]);
-
-  const formatTime = (seconds: number) => {
-    const mins = Math.floor(seconds / 60);
-    const secs = seconds % 60;
-    return `${mins}:${secs < 10 ? '0' : ''}${secs}`;
+  const openApp = () => void invoke('show_main_window');
+  // Beside the text, on its line. Only when a hand is free for them: hands-free, or the pointer is on the pill
+  // (as circles in the round corners they looked out of place, Yash, 2026-12-24).
+  const beside = `absolute top-0 w-6 h-6 flex items-center justify-center text-white/55 hover:text-white group-hover:opacity-100 focus-visible:opacity-100 transition duration-150 ${handsFreeKey ? '' : 'opacity-0'}`;
+  // What was there is gone at once: fading out, it would lie under what comes next (Yash, 2026-12-24).
+  const fade = {
+    initial: { opacity: 0, transform: 'translateX(-6px)' },
+    animate: { opacity: 1, transform: 'translateX(0px)', transition: { duration: 0.18, delay: listening ? 0.12 : 0.05, ease: EASE } },
   };
 
-  const openApp = () => void invoke('show_main_window');
-
-  // Alt+Space-only visibility (IVY.md §13): nothing renders until the real
-  // hotkey fires, and it disappears again once the result confirmation clears.
-  if (mode === 'idle') return null;
-
   return (
-    <div className="w-full h-full flex flex-col items-center justify-start pt-1.5 select-none bg-transparent">
-      <motion.div
-        layout
-        transition={{ type: 'spring', stiffness: 280, damping: 27, mass: 0.75 }}
-        className="relative select-none overflow-hidden w-[352px] h-[54px] rounded-full flex items-center bg-black shrink-0"
-        style={{
-          backgroundColor: '#000000',
-          border: '1px solid rgba(229, 149, 48, 0.35)',
-          boxShadow: 'inset 0 1px 0 rgba(255, 255, 255, 0.12)',
-        }}
-      >
-        <button
-          onClick={openApp}
-          title="Open Ivy"
-          className="shrink-0 w-8 h-8 ml-2 rounded-full flex items-center justify-center text-white/70 hover:text-white bg-white/[0.08] hover:bg-white/[0.16] transition-colors duration-150"
-        >
-          <ExternalLink className="w-3.5 h-3.5" />
-        </button>
+    <div
+      className="group relative w-full h-full select-none overflow-hidden text-white text-left"
+      onPointerMove={(e) => mode === 'tone' && honey.current?.look(e.clientX, e.clientY)}
+    >
+      <canvas ref={canvas} className={`absolute inset-0 w-full h-full ${drawn ? '' : 'invisible'}`} />
+      {!drawn && scene && (
+        <>
+          <div className="absolute rounded-full bg-black border border-[#5a3a12]" style={{ left, top: TOP, width, height: scene.pill[1] }} />
+          <div
+            className={`absolute rounded-full bg-[#FFA133] transition-[left,width] duration-200 ${scene.kind === 'drop' && !scene.busy ? '' : 'animate-pulse'}`}
+            style={{ left: scene.x - scene.half, width: scene.half * 2, top: TOP + Math.min(58, scene.pill[1]) / 2 - (scene.high ?? 4), height: (scene.high ?? 4) * 2 }}
+          />
+        </>
+      )}
 
-        <AnimatePresence mode="wait">
-          {mode === 'recording' && (
-            <motion.div
-              key="recording"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.15 }}
-              className="flex-1 h-full pl-2.5 pr-2 flex items-center justify-between gap-2 min-w-0"
-            >
-              <div className="flex items-center gap-1.5 min-w-0">
-                <div className="flex flex-col min-w-0 leading-none">
-                  <span className="text-[11px] font-semibold text-white truncate flex items-center gap-1">
-                    {formatTime(elapsedSec)} · {activeTone}
-                    {elapsedSec >= 290 ? (
-                      <span className="text-[8.5px] font-semibold text-red-200 bg-red-500/30 px-1.5 py-0.5 rounded-full animate-pulse" title="Ivy finishes and types your words at 5:00">
-                        {Math.max(0, 300 - elapsedSec)}s left
-                      </span>
-                    ) : elapsedSec >= 60 && (
-                      <span className="text-[8.5px] font-medium text-amber-300 bg-amber-400/20 px-1.5 py-0.5 rounded-full" title="Audio is safely buffered">
-                        Buffered
+        {listening && (
+          <motion.div key="listening" {...fade} className="absolute inset-0">
+            <div className="absolute inset-x-0 flex justify-center text-[13px] font-semibold leading-none whitespace-nowrap" style={{ top: TOP + 49, height: 24 }}>
+              <div className="relative flex items-center gap-2">
+                {mode === 'recording' ? (
+                  <>
+                    <span className="tabular-nums">{clock(seconds)}</span>
+                    {seconds >= 290 ? (
+                      <span className="text-[#FFA133]">{Math.max(0, 300 - seconds)}s left</span>
+                    ) : (
+                      <span className={`truncate max-w-[220px] leading-tight text-[12px] font-medium ${handsFreeKey ? 'text-[#FFA133]' : 'text-white/60'}`}>
+                        {handsFreeKey ? `Hands-free, ${handsFreeKey} to finish` : activeApp}
                       </span>
                     )}
-                  </span>
-                  {handsFreeKey ? (
-                    <span className="text-[9px] text-[#E59530] font-medium mt-0.5 truncate">Hands-free · {handsFreeKey} to finish</span>
-                  ) : (
-                    <span className="text-[9px] text-white/50 font-mono mt-0.5 truncate">{activeApp}</span>
-                  )}
-                </div>
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <canvas ref={setWaveformCanvas} width={80} height={24} className="w-[80px] h-[24px] shrink-0" />
-                <button
-                  onClick={onCancel}
-                  title="Cancel recording"
-                  className="shrink-0 w-6 h-6 rounded-full flex items-center justify-center text-white/50 hover:text-white bg-white/[0.08] hover:bg-red-500/25 border border-white/10 hover:border-red-500/40 transition-colors duration-150"
-                >
-                  <X className="w-3.5 h-3.5" />
+                  </>
+                ) : seconds >= 3 ? (
+                  'A few more seconds…'
+                ) : (
+                  'Transcribing…'
+                )}
+                <button onClick={openApp} title="Open Ivy" className={`${beside} right-full mr-1`}>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </button>
+                <button onClick={onCancel} title={mode === 'recording' ? 'Cancel recording' : 'Cancel transcription'} className={`${beside} left-full ml-1`}>
+                  <X className="w-4 h-4" />
                 </button>
               </div>
-            </motion.div>
-          )}
-
-          {mode === 'transcribing' && (
-            <motion.div
-              key="transcribing"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.15 }}
-              className="flex-1 h-full pl-2.5 pr-2 flex items-center justify-between gap-2"
-            >
-              <div className="flex items-center gap-1.5 min-w-0">
-                <div className="w-6 h-6 rounded-full flex items-center justify-center bg-[#E59530] text-black shrink-0">
-                  <Mic className="w-3 h-3" strokeWidth={2.5} />
-                </div>
-                <span className="text-[11.5px] font-semibold text-white truncate">Transcribing…</span>
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <canvas ref={setWaveformCanvas} width={80} height={24} className="w-[80px] h-[24px] shrink-0" />
-                <button
-                  onClick={onCancel}
-                  title="Cancel transcription"
-                  className="shrink-0 w-6 h-6 rounded-full flex items-center justify-center text-white/50 hover:text-white bg-white/[0.08] hover:bg-red-500/25 border border-white/10 hover:border-red-500/40 transition-colors duration-150"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </motion.div>
-          )}
-
-          {mode === 'pasted' && (
-            <motion.div
-              key="pasted"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.15 }}
-              className="flex-1 h-full pl-2.5 pr-3 flex items-center gap-2"
-            >
-              <div
-                className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 border ${
-                  pasted ? 'bg-emerald-500/20 border-emerald-400/40' : 'bg-white/[0.12] border-white/25'
-                }`}
-              >
-                <Check className={`w-3 h-3 stroke-[2.5] ${pasted ? 'text-emerald-400' : 'text-white/80'}`} />
-              </div>
-              {/* Shows clear confirmation: pasted directly, or held back — Ivy
-                  never touches the real clipboard when it can't find a
-                  text field (that used to silently destroy whatever the
-                  user had actually copied, e.g. a password or API key). */}
-              {/* No app name: an app on Linux's Wayland that Ivy can't see. No held-back key there either (no
-                  Alt + V on Wayland): the text waits in History. */}
-              {/* Linux: up to two lines. Its fallback font (Noto Sans) is wider, and the held-back message was cut to "press
-                  Alt + V to pas" (a tester's PC, 2026-10-10). */}
-              <span className={`text-[11.5px] font-medium text-white ${MESSAGE_FIT}`}>
-                {pasted
-                  ? activeApp ? `Pasted to ${activeApp}` : 'Pasted'
-                  : manualPasteHotkey
-                  ? `Couldn't paste automatically — press ${manualPasteHotkey} to paste it`
-                  : "Couldn't paste here — it's saved in History"}
-              </span>
-            </motion.div>
-          )}
-
-          {mode === 'manual-pasted' && (
-            <motion.div
-              key="manual-pasted"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.15 }}
-              className="flex-1 h-full pl-2.5 pr-3 flex items-center gap-2"
-            >
-              <div
-                className={`w-5 h-5 rounded-full flex items-center justify-center shrink-0 border ${
-                  pasted ? 'bg-emerald-500/20 border-emerald-400/40' : 'bg-white/[0.12] border-white/25'
-                }`}
-              >
-                <Check className={`w-3 h-3 stroke-[2.5] ${pasted ? 'text-emerald-400' : 'text-white/80'}`} />
-              </div>
-              <span className="text-[11.5px] font-medium text-white truncate">
-                {pasted ? (activeApp ? `Pasted to ${activeApp}` : 'Pasted') : "Couldn't paste there — copied instead"}
-              </span>
-            </motion.div>
-          )}
-
-          {mode === 'touch-up' && (
-            <motion.div
-              key="touch-up"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.15 }}
-              className="flex-1 h-full pl-2.5 pr-3 flex items-center gap-2"
-            >
-              {touchUpStatus === 'offer' && (
-                <button
-                  id="btn-capsule-touch-up"
-                  onClick={onTouchUp}
-                  className="flex items-center gap-1.5 text-[11.5px] font-medium text-white/90 hover:text-white transition-colors cursor-pointer"
-                >
-                  <Wand2 className="w-3.5 h-3.5 text-[#FFA133]" />
-                  <span>Typos? Touch Up</span>
-                </button>
-              )}
-              {touchUpStatus === 'loading' && (
-                <>
-                  <Wand2 className="w-3.5 h-3.5 text-[#FFA133] shrink-0 animate-pulse" />
-                  {/* No visible countdown — a precise number here would
-                      just be one more thing to be wrong when the real
-                      call runs a beat over or under it. */}
-                  <span className="text-[11.5px] font-medium text-white/80 truncate">Touching up…</span>
-                </>
-              )}
-              {touchUpStatus === 'done' && (
-                <>
-                  <div className="w-5 h-5 rounded-full flex items-center justify-center shrink-0 border bg-emerald-500/20 border-emerald-400/40">
-                    <Check className="w-3 h-3 stroke-[2.5] text-emerald-400" />
-                  </div>
-                  <span className="text-[11.5px] font-medium text-white truncate">Typos fixed</span>
-                </>
-              )}
-              {touchUpStatus === 'clean' && (
-                <>
-                  <div className="w-5 h-5 rounded-full flex items-center justify-center shrink-0 border bg-emerald-500/20 border-emerald-400/40">
-                    <Check className="w-3 h-3 stroke-[2.5] text-emerald-400" />
-                  </div>
-                  <span className="text-[11.5px] font-medium text-white truncate">No typos found</span>
-                </>
-              )}
-              {touchUpStatus === 'error' && (
-                <>
-                  <div className="w-5 h-5 rounded-full flex items-center justify-center shrink-0 border bg-white/[0.12] border-white/25">
-                    <X className="w-3 h-3 stroke-[2.5] text-white/70" />
-                  </div>
-                  <span className="text-[11.5px] font-medium text-white/80 truncate">Couldn't touch it up</span>
-                </>
-              )}
-            </motion.div>
-          )}
-
-          {mode === 'launched' && (
-            <motion.div
-              key="launched"
-              initial={{ clipPath: 'inset(0 100% 0 0 round 999px)' }}
-              animate={{ clipPath: 'inset(0 0% 0 0 round 999px)' }}
-              // Exit deliberately much faster than the 0.6s entrance (and
-              // than the exit above) — this toast can be on screen for up
-              // to 3.2s (`CapsuleWindow.tsx`'s auto-hide delay), and a real
-              // hotkey press during that window switches `mode` to
-              // 'recording' immediately. Under `AnimatePresence mode="wait"`
-              // the incoming child waits for this exit to finish, so a
-              // slow one left the capsule a bare black pill — no dot, no
-              // timer, no waveform — for 600ms while Ivy was already
-              // recording, reading as "the hotkey didn't work".
-              exit={{ clipPath: 'inset(0 0 0 100% round 999px)', transition: { duration: 0.15 } }}
-              transition={{ duration: 0.6, ease: [0.6, 0, 0.2, 1] }}
-              className="flex-1 h-full pl-2.5 pr-3 flex items-center gap-2"
-            >
-              <div className="w-5 h-5 rounded-full flex items-center justify-center shrink-0 bg-[#E59530]/20 border border-[#E59530]/50">
-                <span className="w-2 h-2 rounded-full bg-[#E59530]" />
-              </div>
-              <span className="text-[11.5px] font-medium text-white truncate">Ivy is running in the background</span>
-            </motion.div>
-          )}
-
-          {mode === 'notice' && (
-            <motion.div
-              key="notice"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0, transition: { duration: 0.15 } }}
-              transition={{ duration: 0.2 }}
-              className="flex-1 h-full pl-2.5 pr-3 flex items-center gap-2"
-            >
-              {notice.startsWith('High GPU usage') ? (
-                // GPU-busy switch: a ring fills over the 3 s countdown while the model loads on CPU.
-                <svg className="w-5 h-5 shrink-0 -rotate-90" viewBox="0 0 20 20">
-                  <circle cx="10" cy="10" r="8.5" fill="none" stroke="#E59530" strokeOpacity="0.25" strokeWidth="1.5" />
-                  <motion.circle
-                    cx="10" cy="10" r="8.5" fill="none" stroke="#E59530" strokeWidth="1.5" strokeLinecap="round"
-                    initial={{ pathLength: 0 }}
-                    animate={{ pathLength: 1 }}
-                    transition={{ duration: 3, ease: 'linear' }}
-                  />
-                </svg>
-              ) : notice.startsWith('Ready') ? (
-                <motion.div
-                  initial={{ scale: 0.6, opacity: 0 }}
-                  animate={{ scale: 1, opacity: 1 }}
-                  transition={{ type: 'spring', stiffness: 420, damping: 26 }}
-                  className="w-5 h-5 rounded-full flex items-center justify-center shrink-0 bg-emerald-500/20 border border-emerald-400/50"
-                >
-                  <Check className="w-3 h-3 text-emerald-400" />
-                </motion.div>
-              ) : (
-                <div className="w-5 h-5 rounded-full flex items-center justify-center shrink-0 bg-[#E59530]/20 border border-[#E59530]/50">
-                  <AlertTriangle className="w-3 h-3 text-[#E59530]" />
-                </div>
-              )}
-              {notice.startsWith('Ready') && dictationKey ? (
-                // After the GPU-busy switch: the key drawn as real keycaps, so "Alt + Space" can't be misread as
-                // the Alt + V paste hint (Yash, 2026-11-05).
-                <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-white/85 whitespace-nowrap">
-                  <span className="text-emerald-400 font-semibold">Ready</span>
-                  <span className="text-white/40">·</span>
-                  <span>press</span>
-                  <motion.span
-                    className="flex items-center gap-1"
-                    initial={{ scale: 1 }}
-                    animate={{ scale: [1, 1.08, 1, 1.08, 1] }}
-                    transition={{ duration: 1.2, delay: 0.25, ease: 'easeInOut' }}
-                  >
-                    {dictationKey.split(' + ').map((k, i) => (
-                      <span key={k} className="flex items-center gap-1">
-                        {i > 0 && <span className="text-white/40 text-[10px]">+</span>}
-                        <kbd className="min-w-[22px] h-[18px] px-1.5 flex items-center justify-center rounded-[5px] bg-white/[0.14] border border-white/25 border-b-2 border-b-white/35 font-sans text-[10.5px] font-semibold text-white leading-none">
-                          {k}
-                        </kbd>
-                      </span>
-                    ))}
-                  </motion.span>
-                  <span>again to dictate</span>
-                </span>
-              ) : (
-                <span className={`text-[11.5px] font-medium text-white ${MESSAGE_FIT}`}>{notice}</span>
-              )}
-            </motion.div>
-          )}
-
-          {mode === 'failed' && (
-            <motion.div
-              key="failed"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.15 }}
-              className="flex-1 h-full pl-3 pr-2.5 flex items-center justify-between gap-2 min-w-0"
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <div className="w-5 h-5 rounded-full bg-amber-500/20 border border-amber-400/40 flex items-center justify-center shrink-0">
-                  <AlertTriangle className="w-3 h-3 text-amber-400 stroke-[2.5]" />
-                </div>
-                <div className="flex flex-col min-w-0 leading-tight">
-                  <span className="text-[11px] font-semibold text-white truncate">
-                    {canRetry ? "Audio saved safely" : "Didn't hear anything"}
-                  </span>
-                  {canRetry && (
-                    <span className="text-[9px] text-white/60 truncate">
-                      Retry here or check in App
-                    </span>
-                  )}
-                </div>
-              </div>
-              {canRetry && (
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    onClick={onRetry}
-                    title="Retry transcription now"
-                    className="flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#E59530]/25 hover:bg-[#E59530]/40 border border-[#E59530]/50 text-[10.5px] font-semibold text-white transition-colors duration-150 shadow-sm"
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                    Retry
-                  </button>
-                  <button
-                    onClick={openApp}
-                    title="Open Ivy app to view full recording history & retry"
-                    className="flex items-center gap-0.5 px-2 py-1 rounded-full bg-white/[0.1] hover:bg-white/[0.18] text-[10.5px] font-medium text-white transition-colors duration-150"
-                  >
-                    App
-                  </button>
-                </div>
-              )}
-            </motion.div>
-          )}
-        </AnimatePresence>
-      </motion.div>
-
-      <AnimatePresence>
-        {mode === 'transcribing' && (
-          <motion.div
-            initial={{ opacity: 0, y: -2 }}
-            animate={{ opacity: 0.7, y: 0 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.2 }}
-            className="mt-2 text-[11px] font-medium text-white/70 tracking-wide text-center drop-shadow-[0_1px_3px_rgba(0,0,0,0.85)] pointer-events-none select-none"
-          >
-            Local model can sometimes take a few more seconds, please be patient
+            </div>
           </motion.div>
         )}
-      </AnimatePresence>
+
+        {badge && (
+          <motion.div key={mode + (mode === 'notice' && badge.icon === 'tick' ? 'ready' : '')} {...fade} className="absolute inset-0">
+            <button onClick={openApp} title="Open Ivy" className="absolute w-7 h-7 flex items-center justify-center text-[#1f0b00]" style={{ left: left + 10, top: TOP + 13 }}>
+              <Icon icon={badge.icon} />
+            </button>
+            <div ref={row} className="absolute w-max flex items-center gap-3 text-[13px] font-semibold" style={{ left: left + 48, top: TOP, height: H, maxWidth: 364 }}>
+              <span className="leading-tight line-clamp-2">{badge.text}</span>
+              {mode === 'notice' && onDownload && (
+                <button
+                  onClick={onDownload}
+                  className="shrink-0 h-8 px-3 rounded-full bg-[#FFA133] hover:bg-[#ffb55c] text-[#1f0b00] text-[12px] transition-colors duration-150"
+                >
+                  Download
+                </button>
+              )}
+              {mode === 'failed' && canRetry && (
+                <button
+                  onClick={onRetry}
+                  title="Try the same recording again"
+                  className="shrink-0 flex items-center gap-1.5 h-8 px-3 rounded-full bg-[#FFA133] hover:bg-[#ffb55c] text-[#1f0b00] text-[12px] transition-colors duration-150"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Try again
+                </button>
+              )}
+            </div>
+          </motion.div>
+        )}
+
+        {mode === 'tone' && (
+          <motion.div
+            key="tone"
+            role="radiogroup"
+            aria-label="Rewrite what you just dictated"
+            {...fade}
+            className="absolute cursor-pointer touch-none"
+            style={{ left, top: TOP, width, height: H + 4 }}
+            onPointerEnter={() => onHold?.(true)}
+            onPointerLeave={() => onHold?.(false)}
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              drag.current = { from: e.clientX, moved: false };
+            }}
+            onPointerMove={(e) => {
+              const d = drag.current;
+              if (!d) return;
+              d.moved ||= Math.abs(e.clientX - d.from) > 4;
+              if (d.moved) honey.current?.drag(Math.max(column(0) - 8, Math.min(column(2) + 8, e.clientX)));
+            }}
+            onPointerUp={(e) => {
+              if (!drag.current) return;
+              drag.current = null;
+              honey.current?.drag(null);
+              onTone?.(TONES[nearest(e.clientX)].id);
+            }}
+            onPointerCancel={() => {
+              drag.current = null;
+              honey.current?.drag(null);
+            }}
+          >
+            {TONES.map((t, i) => (
+              <div
+                key={t.id}
+                role="radio"
+                aria-checked={t.id === (writing ?? tone)}
+                aria-label={t.label}
+                className={`absolute inset-y-0 flex items-center justify-center text-[14px] font-semibold ${drawn ? 'opacity-0' : i === at ? 'text-[#1f0b00]' : 'text-white/70'}`}
+                style={{ left: column(i) - left - 59, width: 118 }}
+              >
+                {t.label}
+              </div>
+            ))}
+          </motion.div>
+        )}
     </div>
   );
 };

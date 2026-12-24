@@ -666,15 +666,17 @@ Section Install
 
   !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
-  ; Ivy: a closed Ivy can hold its program file for some seconds (it gives back the GPU first). A silent setup then
-  ; skipped the file, left the old Ivy in place and still reported success (2026-12-24). Wait for it, 20 s at most.
+  ; Ivy: its program file can't be overwritten for some seconds after it closes (it gives back the GPU first, then the
+  ; virus scanner looks at the file). A silent setup then skipped the file, left the old Ivy in place and still reported
+  ; success (2026-12-24). A file in use can be renamed, so the old one steps aside. Trying to open it for writing first
+  ; made it worse: that is what calls the scanner.
+  Delete "$INSTDIR\${MAINBINARYNAME}.old"
   ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
     StrCpy $R9 0
     ${Do}
       ClearErrors
-      FileOpen $R8 "$INSTDIR\${MAINBINARYNAME}.exe" a
+      Rename "$INSTDIR\${MAINBINARYNAME}.exe" "$INSTDIR\${MAINBINARYNAME}.old"
       ${IfNot} ${Errors}
-        FileClose $R8
         ${ExitDo}
       ${EndIf}
       Sleep 500
@@ -685,6 +687,10 @@ Section Install
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
+  ${IfNot} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    Rename "$INSTDIR\${MAINBINARYNAME}.old" "$INSTDIR\${MAINBINARYNAME}.exe"
+  ${EndIf}
+  Delete "$INSTDIR\${MAINBINARYNAME}.old" ; still in use: the next setup or the uninstaller takes it
 
   ; Copy resources
   {{#each resources_dirs}}
@@ -823,6 +829,7 @@ Section Uninstall
   ; Delete the app directory and its content from disk
   ; Copy main executable
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
+  Delete "$INSTDIR\${MAINBINARYNAME}.old"
 
   ; Delete resources
   {{#each resources}}

@@ -37,7 +37,7 @@ const WINDOW_SAMPLES: usize = 800 * 160;
 /// A window's last mel frame reaches 200 samples (half an FFT) past its end; 0.1 s more for safety.
 const LOOKAHEAD_SAMPLES: usize = 200 + 1_600;
 /// Proposed draft tokens per check (measured on an i7-13620H CPU: checking 8 costs ~2.9 single steps, 16 ~5.4).
-const MAX_PROPOSE: usize = 10;
+pub(crate) const MAX_PROPOSE: usize = 10;
 const N_BATCH: i32 = 1024;
 
 /// Where the worker reads the recording so far (16 kHz mono). `None` = the live view can't be trusted.
@@ -597,7 +597,6 @@ pub struct LiveSession {
 /// RTX 4060: 1.4x slower with EcoQoS, and with other work on the E-cores a 4 s clip wasn't done after 28 s (0.2 s
 /// without EcoQoS).
 pub(crate) fn opt_out_of_power_throttling() {
-    #[cfg(windows)]
     {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -619,6 +618,24 @@ pub(crate) fn opt_out_of_power_throttling() {
                 log::warn!("Ivy: couldn't opt out of power throttling: {e}");
             }
         });
+    }
+}
+
+/// The model's work on the graphics card waits for everything that is being drawn. The card rests at its lowest speed
+/// while the user talks, so each 8 s window read then held up the overlay (25 pictures a second, for a fifth of a
+/// second), and a game or video beside Ivy dropped from 144 to 96 a second. At idle priority neither happens. The model
+/// is as fast as before on a free card; next to a busy program 29 s of speech takes 0.6-0.8 s instead of 0.4 s
+/// (RTX 4060, 2026-12-24). Only for this process: WebView2 draws the overlay in its own. Does nothing where Windows'
+/// "Hardware-accelerated GPU scheduling" is off.
+pub(crate) fn let_the_screen_go_first() {
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn D3DKMTSetProcessSchedulingPriorityClass(process: windows::Win32::Foundation::HANDLE, class: i32) -> i32;
+    }
+    const IDLE: i32 = 0;
+    let r = unsafe { D3DKMTSetProcessSchedulingPriorityClass(windows::Win32::System::Threading::GetCurrentProcess(), IDLE) };
+    if r != 0 {
+        log::warn!("Ivy: couldn't lower its graphics priority: {r:#x}");
     }
 }
 

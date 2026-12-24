@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { HoneyTabs, Keys } from './HoneyControls';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Search,
@@ -13,7 +14,6 @@ import {
 } from 'lucide-react';
 import { DictationSession } from '../types';
 import { useEscape } from '../utils/useEscape';
-import { IS_LINUX, keyLabel } from '../utils/platform';
 
 interface HistoryViewProps {
   sessions: DictationSession[];
@@ -34,7 +34,6 @@ interface RetryResult {
   wordsCount: number;
 }
 
-const ACCENT_RGB = '255, 107, 0';
 
 export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSession, onUpdateSession, historyDays, onHistoryDays, hotkey }) => {
   const [searchQuery, setSearchQuery] = useState('');
@@ -73,9 +72,6 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
         setPastedId(session.id);
         setTimeout(() => setPastedId(null), 1800);
       } else {
-        // Linux: no paste holds the text for Alt + V and leaves the clipboard alone, so "Copied" wasn't true (a
-        // tester's PC, 2026-10-11); it's copied here, as the Copy button does.
-        if (IS_LINUX) await navigator.clipboard?.writeText(session.fullTranscript);
         setToast('Copied — no text box found');
       }
     } catch {
@@ -205,55 +201,41 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
 
   return (
     <div id="screen-history" className="flex-1 flex flex-col h-full overflow-hidden relative">
-      <header className="px-8 pt-7 pb-5 shrink-0 space-y-5">
+      <header className="px-8 pt-7 pb-5 shrink-0 space-y-4">
         <div className="flex items-start justify-between gap-4">
           <div>
-            <h1 className="text-[22px] font-semibold tracking-tight text-white/95">History</h1>
-            <p className="text-[12.5px] text-white/40 mt-1">
+            <h1 className="text-[28px] font-semibold tracking-tight text-white/95">History</h1>
+            <p className="text-[16px] leading-snug text-white/80 mt-2 text-pretty max-w-2xl">
               Every dictation, kept on this machine only. Both the transcript and the recording are deleted
-              automatically after {historyDays === 1 ? '24 hours' : `${historyDays} days`} — nothing is kept longer than that.
+              automatically after {historyDays === 1 ? '24 hours' : `${historyDays} days`}. Nothing is kept longer than that.
             </p>
-            <div className="mt-3 flex items-center gap-2 text-[12px] text-white/55">
-              <span>Keep for</span>
-              <div className="flex rounded-lg border border-white/10 overflow-hidden">
-                {KEEP_OPTIONS.map((d) => (
-                  <button
-                    key={d}
-                    type="button"
-                    onClick={() => onHistoryDays(d)}
-                    className={`px-2.5 py-1 text-[12px] font-semibold transition-colors duration-150 ${
-                      historyDays === d ? 'text-white' : 'text-white/50 hover:text-white/80 hover:bg-white/[0.04]'
-                    }`}
-                    style={historyDays === d ? { backgroundColor: `rgb(${ACCENT_RGB})` } : undefined}
-                  >
-                    {d === 1 ? '24 h' : `${d} days`}
-                  </button>
-                ))}
-              </div>
-            </div>
           </div>
           {sessions.length > 0 && (
             <button
               id="clear-all-history-btn"
               onClick={() => setShowClearConfirm(true)}
               disabled={isClearingAll}
-              className="shrink-0 px-4 py-2 rounded-xl text-[12.5px] font-semibold text-white disabled:opacity-50 transition-opacity duration-150"
-              style={{ backgroundColor: `rgb(${ACCENT_RGB})` }}
+              className="shrink-0 h-9 px-4 rounded-full text-[13px] font-medium text-white/85 bg-white/[0.07] hover:bg-white/[0.13] hover:text-white transition-colors duration-150 hover:!bg-red-500/80 disabled:opacity-50"
             >
               {isClearingAll ? 'Clearing…' : 'Clear all transcriptions'}
             </button>
           )}
         </div>
 
+        <div className="flex items-center gap-3 text-[13px] text-white/65">
+          <span className="whitespace-nowrap">Keep for</span>
+          <HoneyTabs label="Keep for" value={historyDays} onPick={onHistoryDays} items={KEEP_OPTIONS.map((d) => ({ id: d, label: d === 1 ? '24 hours' : `${d} days` }))} />
+        </div>
+
         <div className="relative">
-          <Search className="w-4 h-4 text-white/30 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <Search className="w-4 h-4 text-white/55 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             id="history-search-input"
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search transcripts"
-            className="w-full bg-white/[0.04] border border-white/[0.08] rounded-2xl pl-10 pr-3 py-2.5 text-[13px] text-white/90 focus:outline-none focus:border-white/[0.18] focus:bg-white/[0.06] transition-colors duration-150"
+            className="w-full rounded-xl bg-white/[0.06] text-white placeholder:text-white/50 outline-none focus:bg-white/[0.09] transition-colors duration-150 h-11 pl-10 pr-3 text-[14px]"
           />
         </div>
       </header>
@@ -264,13 +246,11 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
             <p className="text-[13px] text-white/60">
               {sessions.length === 0 ? 'No dictations yet' : 'Nothing matches that search'}
             </p>
-            <p className="text-[12px] text-white/30 mt-1.5">
+            <p className="text-[12px] text-white/55 mt-1.5">
               {sessions.length === 0 ? (
                 <>
                   Hold{' '}
-                  <kbd className="px-1.5 py-0.5 rounded bg-white/[0.07] text-white/70 text-[10.5px]">
-                    {keyLabel(hotkey)}
-                  </kbd>{' '}
+                  <Keys combo={hotkey} />{' '}
                   anywhere and speak.
                 </>
               ) : (
@@ -301,12 +281,12 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                   onClick={() => setExpandedId(isExpanded ? null : session.id)}
                   className="group relative flex gap-5 py-4 cursor-pointer"
                 >
-                  {/* Timestamp rail. Linux shows older days as "Oct 10, 7:47 PM" (get_history), one line at w-28. */}
-                  <div className={`${IS_LINUX ? 'w-28' : 'w-24'} shrink-0 pt-0.5`}>
-                    <div className="font-mono text-[11px] text-white/45 tabular leading-snug">
+                  {/* Timestamp rail. */}
+                  <div className="w-24 shrink-0 pt-0.5">
+                    <div className="text-[12px] text-white/65 tabular leading-snug">
                       {session.timestamp}
                     </div>
-                    <div className="font-mono text-[10.5px] text-white/25 mt-1 tabular">
+                    <div className="text-[12px] text-white/55 mt-1 tabular">
                       {session.duration}
                     </div>
                   </div>
@@ -323,8 +303,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                         <p className="text-[13.5px] leading-relaxed text-amber-400/90 flex items-center gap-2">
                           <AlertCircle className="w-4 h-4 shrink-0 text-amber-400" />
                           <span>
-                            Couldn't transcribe — audio was saved safely.
-                            {retryFailed && <span className="text-white/40 ml-1.5">(retry failed)</span>}
+                            Couldn't transcribe. The audio was saved safely.
+                            {retryFailed && <span className="text-white/55 ml-1.5">(retry failed)</span>}
                           </span>
                         </p>
                         {session.audioPath && (
@@ -345,7 +325,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                     ) : (
                       <p
                         className={`text-[13.5px] leading-relaxed text-white/85 select-text ${
-                          isExpanded ? '' : 'line-clamp-2'
+                          isExpanded ? 'break-words' : 'line-clamp-2 break-words'
                         }`}
                       >
                         {isExpanded ? session.fullTranscript : session.preview}
@@ -353,21 +333,11 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                     )}
 
                     <div className="flex items-center gap-2 mt-2">
-                      <span
-                        className="px-2 py-0.5 rounded-full text-[10.5px] font-medium"
-                        style={{
-                          backgroundColor: `rgba(${ACCENT_RGB}, 0.12)`,
-                          border: `1px solid rgba(${ACCENT_RGB}, 0.26)`,
-                          color: `rgb(${ACCENT_RGB})`,
-                        }}
-                      >
-                        {session.tonePreset}
-                      </span>
-                      <span className="text-[11px] text-white/30">{session.appTarget}</span>
+                      <span className="text-[12px] text-white/55">{session.appTarget}</span>
                       {!transcriptionFailed && (
                         <>
-                          <span className="text-[11px] text-white/20">·</span>
-                          <span className="font-mono text-[10.5px] text-white/30 tabular">
+                          <span className="text-[12px] text-white/55">·</span>
+                          <span className="text-[12px] text-white/55 tabular">
                             {session.wordsCount}w
                           </span>
                         </>
@@ -385,7 +355,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                         id={`play-${session.id}`}
                         onClick={() => void handleExtractAudio(session)}
                         title="Download recording"
-                        className="p-2 rounded-xl text-white/40 hover:text-white hover:bg-white/[0.08] transition-colors duration-150"
+                        className="p-2 rounded-xl text-white/55 hover:text-white hover:bg-white/[0.08] transition-colors duration-150"
                       >
                         <Download className="w-3.5 h-3.5" />
                       </button>
@@ -397,9 +367,9 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                         onClick={() => void handleRetryTranscription(session)}
                         disabled={isRetrying}
                         title={isRetrying ? 'Retrying transcription...' : 'Retry transcription'}
-                        className="p-2 rounded-xl text-white/40 hover:text-[#E59530] hover:bg-white/[0.08] transition-colors duration-150 disabled:opacity-40"
+                        className="p-2 rounded-xl text-white/55 hover:text-white hover:bg-white/[0.08] transition-colors duration-150 disabled:opacity-40"
                       >
-                        <RefreshCw className={`w-3.5 h-3.5 ${isRetrying ? 'animate-spin text-[#E59530]' : ''}`} />
+                        <RefreshCw className={`w-3.5 h-3.5 ${isRetrying ? 'animate-spin text-white' : ''}`} />
                       </button>
                     )}
 
@@ -408,7 +378,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                         id={`copy-${session.id}`}
                         onClick={() => handleCopy(session)}
                         title="Copy transcript"
-                        className="p-2 rounded-xl text-white/40 hover:text-white hover:bg-white/[0.08] transition-colors duration-150"
+                        className="p-2 rounded-xl text-white/55 hover:text-white hover:bg-white/[0.08] transition-colors duration-150"
                       >
                         {isCopied ? (
                           <Check className="w-3.5 h-3.5 text-emerald-400" />
@@ -423,7 +393,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                         id={`more-${session.id}`}
                         onClick={() => setMenuId(menuOpen ? null : session.id)}
                         title="More options"
-                        className="p-2 rounded-xl text-white/40 hover:text-white hover:bg-white/[0.08] transition-colors duration-150"
+                        className="p-2 rounded-xl text-white/55 hover:text-white hover:bg-white/[0.08] transition-colors duration-150"
                       >
                         <MoreVertical className="w-3.5 h-3.5" />
                       </button>
@@ -434,7 +404,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                           <div
                             className="absolute z-30 top-full right-0 mt-1.5 min-w-[190px] rounded-2xl overflow-hidden py-1"
                             style={{
-                              backgroundColor: 'rgba(16, 13, 20, 0.97)',
+                              backgroundColor: '#1d1916',
                               border: '1px solid rgba(255,255,255,0.1)',
                               backdropFilter: 'blur(20px)',
                             }}
@@ -445,7 +415,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                                   setMenuId(null);
                                   void handleRetryPaste(session);
                                 }}
-                                className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-[12.5px] text-left text-white/80 hover:bg-white/[0.07] transition-colors duration-150"
+                                className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-[13px] text-left text-white/80 hover:bg-white/[0.07] transition-colors duration-150"
                               >
                                 {isPasted ? (
                                   <Check className="w-3.5 h-3.5 text-emerald-400" />
@@ -464,7 +434,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                                   void handleRetryTranscription(session);
                                 }}
                                 disabled={isRetrying}
-                                className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-[12.5px] text-left text-white/80 hover:bg-white/[0.07] transition-colors duration-150 disabled:opacity-40"
+                                className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-[13px] text-left text-white/80 hover:bg-white/[0.07] transition-colors duration-150 disabled:opacity-40"
                               >
                                 <RefreshCw className={`w-3.5 h-3.5 ${isRetrying ? 'animate-spin' : ''}`} />
                                 Retry transcription
@@ -476,7 +446,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                                   setMenuId(null);
                                   void handleExtractAudio(session);
                                 }}
-                                className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-[12.5px] text-left text-white/80 hover:bg-white/[0.07] transition-colors duration-150"
+                                className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-[13px] text-left text-white/80 hover:bg-white/[0.07] transition-colors duration-150"
                               >
                                 <Download className="w-3.5 h-3.5" />
                                 Extract audio
@@ -487,7 +457,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                                 setMenuId(null);
                                 onDeleteSession(session.id);
                               }}
-                              className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-[12.5px] text-left text-red-400/90 hover:bg-red-500/10 transition-colors duration-150"
+                              className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-[13px] text-left text-red-400/90 hover:bg-red-500/10 transition-colors duration-150"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                               Delete transcript
@@ -506,7 +476,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                         e.stopPropagation();
                         setExpandedDupId(expandedDupId === session.id ? null : session.id);
                       }}
-                      className="text-[11px] text-white/35 hover:text-white/60 transition-colors duration-150"
+                      className="text-[12px] text-white/55 hover:text-white/60 transition-colors duration-150"
                     >
                       {expandedDupId === session.id
                         ? 'Hide similar attempts'
@@ -515,8 +485,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                     {expandedDupId === session.id && (
                       <div className="mt-2 space-y-2 border-l border-white/[0.08] pl-3">
                         {duplicates.map((dup) => (
-                          <div key={dup.id} className="flex items-center justify-between gap-3 text-[11.5px] text-white/45">
-                            <span className="font-mono text-[10px] text-white/30 shrink-0">{dup.timestamp}</span>
+                          <div key={dup.id} className="flex items-center justify-between gap-3 text-[12px] text-white/65">
+                            <span className="text-[12px] text-white/55 shrink-0">{dup.timestamp}</span>
                             <span className="truncate flex-1 select-text">{dup.preview}</span>
                             <button
                               onClick={(e) => {
@@ -524,7 +494,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                                 onDeleteSession(dup.id);
                               }}
                               title="Delete this attempt"
-                              className="text-white/25 hover:text-red-400 transition-colors duration-150 shrink-0"
+                              className="text-white/55 hover:text-red-400 transition-colors duration-150 shrink-0"
                             >
                               <Trash2 className="w-3 h-3" />
                             </button>
@@ -543,8 +513,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
 
       {toast && (
         <div
-          className="absolute bottom-5 left-1/2 -translate-x-1/2 px-4 py-2.5 rounded-xl text-[12.5px] text-white/90 shadow-lg"
-          style={{ backgroundColor: 'rgba(16, 13, 20, 0.97)', border: '1px solid rgba(255,255,255,0.12)' }}
+          className="absolute bottom-5 left-1/2 -translate-x-1/2 px-4 py-2.5 rounded-xl text-[13px] text-white/90 shadow-lg"
+          style={{ backgroundColor: '#1d1916', border: '1px solid rgba(255,255,255,0.12)' }}
         >
           {toast}
         </div>
@@ -555,24 +525,21 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
       {showClearConfirm && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 animate-in fade-in duration-200">
           <div
-            className="w-full max-w-md p-6 rounded-3xl border border-white/[0.14] shadow-[0_30px_70px_-15px_rgba(0,0,0,0.95)]"
-            style={{ backgroundColor: 'rgba(16, 12, 20, 0.98)' }}
+            className="w-full max-w-md p-6 rounded-2xl shadow-[0_30px_70px_-15px_rgba(0,0,0,0.95)]"
+            style={{ backgroundColor: '#1d1916' }}
           >
             <div className="flex items-center gap-3.5 mb-2">
-              <div className="w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 bg-red-500/15 border border-red-500/30 text-red-400">
-                <Trash2 className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-[15.5px] font-semibold text-white/95 tracking-tight">
+                            <div>
+                <h3 className="text-[16px] font-semibold text-white/95 tracking-tight">
                   Clear all transcriptions?
                 </h3>
-                <p className="text-[11.5px] text-white/40 mt-0.5">
+                <p className="text-[12px] text-white/55 mt-0.5">
                   {sessions.length} transcript{sessions.length === 1 ? '' : 's'} and their recordings
                 </p>
               </div>
             </div>
 
-            <p className="text-[12.5px] text-white/70 leading-relaxed mt-3">
+            <p className="text-[13px] text-white/70 leading-relaxed mt-3">
               This deletes every transcript and every saved recording right now. This can't be undone.
             </p>
 
@@ -580,14 +547,14 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
               <button
                 disabled={isClearingAll}
                 onClick={() => setShowClearConfirm(false)}
-                className="px-4 py-2 rounded-xl text-[12px] font-medium text-white/70 hover:text-white bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08] transition-colors disabled:opacity-50"
+                className="h-10 px-5 rounded-full text-[13px] font-medium text-white/75 hover:text-white hover:bg-white/[0.08] transition-colors disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 disabled={isClearingAll}
                 onClick={() => void handleClearAll()}
-                className="px-4 py-2 rounded-xl text-[12px] font-semibold text-white bg-red-500 hover:bg-red-600 transition-colors disabled:opacity-50"
+                className="h-10 px-5 rounded-full text-[13px] font-semibold text-white bg-red-600 hover:bg-red-500 transition-colors disabled:opacity-50"
               >
                 {isClearingAll ? 'Clearing…' : 'Delete everything'}
               </button>

@@ -1,4 +1,4 @@
-//! Ivy's speech model: two files (2.4 GB) that ship outside the installer, because NSIS can't hold more than
+//! Ivy's models, downloaded once each. The speech model: two files (2.4 GB) that ship outside the installer, because NSIS can't hold more than
 //! 2 GB and GitHub caps each release file at 2 GB. Setup copies them in when they lie next to it (an offline
 //! install); otherwise Ivy downloads them itself on first start, the way apps that fetch their content after
 //! install do, with progress in its own window (src/components/ModelDownload.tsx).
@@ -7,14 +7,13 @@
 //! one-connection install died with curl exit 18 at ~570 KB/s, 2026-10-07). Failed pieces are fetched again,
 //! finished ones survive a restart (`<file>.part` plus the `<file>.pieces` list), and each file must match its
 //! pinned SHA-256 before it gets its real name and Ivy loads it.
+//!
+//! The Grammar and Formal model (2.7 GB, src/rewrite.rs) comes the same way, but only when the user asks for it.
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-#[cfg(windows)]
 use std::os::windows::fs::FileExt;
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,6 +31,9 @@ pub const FILES: [(&str, u64, &str); 2] = [
     ("mmproj-ivy-lite-f16.gguf", 641_774_016, "07ed1cc9c96c19aba84354b9135c69332747a98d50363a321bf1418aececfc00"),
     ("ivy-lite-Q8_0.gguf", 1_834_422_208, "da50c4dcfc9bb36baeca3a5dedb742988dbe1058ab282dbb62d8a31be27795ed"),
 ];
+/// One file over GitHub's 2 GB limit, so it lies on Hugging Face, next to the speech model.
+pub const REWRITE_FILES: [(&str, u64, &str); 1] =
+    [("ivy-rewrite-Q4_K_M.gguf", 2_741_244_320, "74bcde61004bf35a8d1dd97050d123ee196027e1cc700f1faec79c5c15a6e79e")];
 const PIECE: u64 = 32 << 20;
 const WORKERS: usize = 8;
 const ROUNDS: u32 = 20;
@@ -49,22 +51,38 @@ pub struct Status {
     pub message: String,
 }
 
-static STATUS: Mutex<Status> =
-    Mutex::new(Status { state: "checking", done: 0, total: 0, speed: 0.0, message: String::new() });
-static RUNNING: AtomicBool = AtomicBool::new(false);
-
-pub fn status() -> Status {
-    STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+pub struct Model {
+    base_url: &'static str,
+    files: &'static [(&'static str, u64, &'static str)],
+    /// Its name in messages.
+    what: &'static str,
+    /// The window hears every change of `status` as this event.
+    event: &'static str,
+    status: Mutex<Status>,
+    running: AtomicBool,
 }
 
-pub fn is_ready() -> bool {
-    status().state == "ready"
+const fn not_checked() -> Mutex<Status> {
+    Mutex::new(Status { state: "checking", done: 0, total: 0, speed: 0.0, message: String::new() })
 }
 
-fn set(app: &tauri::AppHandle, s: Status) {
-    *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
-    let _ = app.emit("ivy://model-download", s);
-}
+pub static SPEECH: Model = Model {
+    base_url: BASE_URL,
+    files: &FILES,
+    what: "Ivy's speech model",
+    event: "ivy://model-download",
+    status: not_checked(),
+    running: AtomicBool::new(false),
+};
+
+pub static REWRITE: Model = Model {
+    base_url: "https://huggingface.co/raj7676/ivy-dictation/resolve/main",
+    files: &REWRITE_FILES,
+    what: "the Grammar and Formal model",
+    event: "ivy://rewrite-download",
+    status: not_checked(),
+    running: AtomicBool::new(false),
+};
 
 fn simple(state: &'static str, message: impl Into<String>) -> Status {
     Status { state, done: 0, total: 0, speed: 0.0, message: message.into() }
@@ -76,40 +94,55 @@ fn in_place(dir: &Path, name: &str, size: u64) -> bool {
     fs::metadata(dir.join(name)).map(|m| m.len() == size).unwrap_or(false)
 }
 
-/// At startup, before the window loads: "ready" or "missing" from the files on disk, so the window never
-/// guesses. Only "missing" ever shows the download screen (Yash: one time only, never a flash).
-pub fn check(dir: &Path) {
-    let state = if FILES.iter().all(|(name, size, _)| in_place(dir, name, *size)) { "ready" } else { "missing" };
-    *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = simple(state, "");
-}
+impl Model {
+    pub fn status(&self) -> Status {
+        self.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 
-/// After `check`, and from the Retry button: ready if both files are in place, else downloads them on a
-/// background thread. `on_ready` runs once the model is usable, with `true` only right after a download.
-pub fn ensure(app: &tauri::AppHandle, dir: PathBuf, on_ready: fn(&tauri::AppHandle, bool)) {
-    if FILES.iter().all(|(name, size, _)| in_place(&dir, name, *size)) {
-        set(app, simple("ready", ""));
-        on_ready(app, false);
-        return;
+    pub fn is_ready(&self) -> bool {
+        self.status().state == "ready"
     }
-    if RUNNING.swap(true, Ordering::SeqCst) {
-        return;
+
+    fn set(&self, app: &tauri::AppHandle, s: Status) {
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
+        let _ = app.emit(self.event, s);
     }
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let result = download(&app, &dir);
-        RUNNING.store(false, Ordering::SeqCst);
-        match result {
-            Ok(()) => {
-                log::info!("Ivy: speech model downloaded and checked");
-                set(&app, simple("ready", ""));
-                on_ready(&app, true);
-            }
-            Err(e) => {
-                log::error!("Ivy: speech model download failed: {e}");
-                set(&app, simple("failed", e));
-            }
+
+    /// At startup, before the window loads: "ready" or "missing" from the files on disk, so the window never
+    /// guesses. Only "missing" ever shows the download screen (Yash: one time only, never a flash).
+    pub fn check(&self, dir: &Path) {
+        let state = if self.files.iter().all(|(name, size, _)| in_place(dir, name, *size)) { "ready" } else { "missing" };
+        *self.status.lock().unwrap_or_else(|e| e.into_inner()) = simple(state, "");
+    }
+
+    /// After `check`, and from the Retry button: ready if the files are in place, else downloads them on a
+    /// background thread. `on_ready` runs once the model is usable, with `true` only right after a download.
+    pub fn ensure(&'static self, app: &tauri::AppHandle, dir: PathBuf, on_ready: fn(&tauri::AppHandle, bool)) {
+        if self.files.iter().all(|(name, size, _)| in_place(&dir, name, *size)) {
+            self.set(app, simple("ready", ""));
+            on_ready(app, false);
+            return;
         }
-    });
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let result = download(self, &app, &dir);
+            self.running.store(false, Ordering::SeqCst);
+            match result {
+                Ok(()) => {
+                    log::info!("Ivy: {} downloaded and checked", self.what);
+                    self.set(&app, simple("ready", ""));
+                    on_ready(&app, true);
+                }
+                Err(e) => {
+                    log::error!("Ivy: {} didn't download: {e}", self.what);
+                    self.set(&app, simple("failed", e));
+                }
+            }
+        });
+    }
 }
 
 struct Part {
@@ -120,9 +153,10 @@ struct Part {
     pieces: Mutex<File>,
 }
 
-fn download(app: &tauri::AppHandle, dir: &Path) -> Result<(), String> {
+fn download(model: &'static Model, app: &tauri::AppHandle, dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
-    let todo: Vec<_> = FILES.iter().filter(|(name, size, _)| !in_place(dir, name, *size)).collect();
+    let what = model.what;
+    let todo: Vec<_> = model.files.iter().filter(|(name, size, _)| !in_place(dir, name, *size)).collect();
     let total: u64 = todo.iter().map(|(_, size, _)| size).sum();
 
     let mut parts = Vec::new();
@@ -144,7 +178,7 @@ fn download(app: &tauri::AppHandle, dir: &Path) -> Result<(), String> {
             // ponytail: no disk-space check up front; set_len below fails straight away when the drive is too
             // small, before anything is downloaded.
             file.set_len(*size).map_err(|e| {
-                format!("Not enough free disk space for Ivy's speech model (it needs {:.1} GB). {e}", total as f64 / 1e9)
+                format!("Not enough free disk space for {what} (it needs {:.1} GB). {e}", total as f64 / 1e9)
             })?;
         }
         // Emptied first when starting over: an append-only handle can't be truncated on Windows (Access denied).
@@ -160,7 +194,7 @@ fn download(app: &tauri::AppHandle, dir: &Path) -> Result<(), String> {
                 queue.push_back((i, p));
             }
         }
-        parts.push(Part { url: format!("{BASE_URL}/{name}"), size: *size, file, pieces: Mutex::new(pieces) });
+        parts.push(Part { url: format!("{}/{name}", model.base_url), size: *size, file, pieces: Mutex::new(pieces) });
     }
 
     let parts = Arc::new(parts);
@@ -175,7 +209,7 @@ fn download(app: &tauri::AppHandle, dir: &Path) -> Result<(), String> {
         .user_agent(concat!("Ivy/", env!("CARGO_PKG_VERSION")))
         .build();
 
-    let progress = Progress::start(app.clone(), done.clone(), total);
+    let progress = Progress::start(model, app.clone(), done.clone(), total);
     let mut last_error = String::new();
     for round in 1..=ROUNDS {
         if queue.is_empty() {
@@ -218,7 +252,7 @@ fn download(app: &tauri::AppHandle, dir: &Path) -> Result<(), String> {
     progress.stop();
     if !queue.is_empty() {
         return Err(format!(
-            "Couldn't download Ivy's speech model ({last_error}). Check your internet connection, then press Retry: \
+            "Couldn't download {what} ({last_error}). Check your internet connection, then press Retry: \
              the finished part is kept."
         ));
     }
@@ -226,10 +260,10 @@ fn download(app: &tauri::AppHandle, dir: &Path) -> Result<(), String> {
     for (part, (name, size, sha)) in parts.iter().zip(&todo) {
         let part_path = dir.join(format!("{name}.part"));
         let list_path = dir.join(format!("{name}.pieces"));
-        set(app, Status { state: "verifying", done: 0, total: *size, speed: 0.0, message: String::new() });
+        model.set(app, Status { state: "verifying", done: 0, total: *size, speed: 0.0, message: String::new() });
         let hash = sha256(&part.file, *size, |n| {
             if n % (64 << 20) < (1 << 20) || n == *size {
-                set(app, Status { state: "verifying", done: n, total: *size, speed: 0.0, message: String::new() });
+                model.set(app, Status { state: "verifying", done: n, total: *size, speed: 0.0, message: String::new() });
             }
         })?;
         if hash != *sha {
@@ -279,10 +313,7 @@ fn fetch_piece(agent: &ureq::Agent, part: &Part, p: u64, done: &AtomicU64) -> Re
         };
         let mut chunk = &buf[..n];
         while !chunk.is_empty() {
-            #[cfg(windows)]
             let written = part.file.seek_write(chunk, pos);
-            #[cfg(unix)]
-            let written = part.file.write_at(chunk, pos);
             match written {
                 Ok(w) => {
                     chunk = &chunk[w..];
@@ -304,10 +335,7 @@ fn sha256(file: &File, size: u64, mut progress: impl FnMut(u64)) -> Result<Strin
     let mut buf = vec![0u8; 1 << 20];
     let mut pos = 0u64;
     while pos < size {
-        #[cfg(windows)]
         let read = file.seek_read(&mut buf, pos);
-        #[cfg(unix)]
-        let read = file.read_at(&mut buf, pos);
         let n = read.map_err(|e| format!("Couldn't read the download back: {e}"))?;
         if n == 0 {
             return Err("The download is shorter than it should be. Press Retry.".to_string());
@@ -327,7 +355,7 @@ struct Progress {
 }
 
 impl Progress {
-    fn start(app: tauri::AppHandle, done: Arc<AtomicU64>, total: u64) -> Self {
+    fn start(model: &'static Model, app: tauri::AppHandle, done: Arc<AtomicU64>, total: u64) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let paused: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let (stop2, paused2) = (stop.clone(), paused.clone());
@@ -341,7 +369,7 @@ impl Progress {
                 let state = if message.is_some() { "retrying" } else { "downloading" };
                 speed = if message.is_some() { 0.0 } else { 0.8 * speed + 0.2 * (now.saturating_sub(prev) as f64 * 2.0) };
                 prev = now;
-                set(&app, Status { state, done: now, total, speed, message: message.unwrap_or_default() });
+                model.set(&app, Status { state, done: now, total, speed, message: message.unwrap_or_default() });
             }
         });
         Progress { stop, paused, thread }

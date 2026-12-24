@@ -1,15 +1,11 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-#[cfg(windows)]
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
 use windows::core::Interface;
-#[cfg(windows)]
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1,
     DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
-#[cfg(windows)]
 use windows::Win32::System::Power::GetSystemPowerStatus;
 
 /// Real read of Windows' own power state (`GetSystemPowerStatus`) — true
@@ -18,16 +14,12 @@ use windows::Win32::System::Power::GetSystemPowerStatus;
 /// battery report this), which must not be treated as "on battery" or a
 /// desktop with no battery would wrongly get forced to CPU forever.
 pub fn is_on_battery() -> bool {
-    #[cfg(windows)]
     unsafe {
         let mut status = Default::default();
         if GetSystemPowerStatus(&mut status).is_ok() {
             return status.ACLineStatus == 0;
         }
     }
-    #[cfg(target_os = "linux")]
-    return crate::linux::on_battery();
-    #[allow(unreachable_code)]
     false
 }
 
@@ -52,7 +44,6 @@ pub fn is_vram_evicted() -> bool {
 
 /// The dedicated GPU (largest VRAM): name, total MB, Ivy's own VRAM use MB, and its LUID as Windows'
 /// counter instance names spell it ("luid_0x00000000_0x00012b5c").
-#[cfg(windows)]
 fn best_adapter() -> Option<(String, u64, u64, String)> {
     unsafe {
         let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
@@ -82,9 +73,27 @@ fn best_adapter() -> Option<(String, u64, u64, String)> {
     }
 }
 
+/// Graphics memory still free for Ivy on the dedicated GPU, as Windows budgets it. 0: no such GPU.
+pub fn free_vram_mb() -> u64 {
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return 0 };
+        (0..)
+            .map_while(|i| factory.EnumAdapters1(i).ok())
+            .filter_map(|a| a.cast::<IDXGIAdapter3>().ok())
+            .filter_map(|a| {
+                let dedicated = a.GetDesc1().ok()?.DedicatedVideoMemory as u64;
+                let mut mem = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut mem).ok()?;
+                // A processor's built-in graphics has a big "budget" of ordinary memory and is no faster.
+                (dedicated > 1 << 30).then(|| mem.Budget.saturating_sub(mem.CurrentUsage) >> 20)
+            })
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 /// For Settings: the GPU, Ivy's VRAM use, and the current load from other programs.
 pub fn query_gpu_telemetry() -> GpuTelemetry {
-    #[cfg(windows)]
     if let Some((name, total_mb, used_mb, _)) = best_adapter() {
         return GpuTelemetry {
             adapter_name: name,
@@ -103,32 +112,19 @@ pub fn query_gpu_telemetry() -> GpuTelemetry {
     }
 }
 
-/// What Settings shows when no adapter could be read; on a Mac, the chip Ivy runs on ("Apple M2"); on Linux, the
-/// GPU llama.cpp's Vulkan sees, or "" for none (Settings then says Ivy runs on the CPU).
+/// What Settings shows when no adapter could be read.
 fn default_adapter_name() -> String {
-    #[cfg(target_os = "macos")]
-    {
-        let chip = crate::macos::chip_name();
-        if !chip.is_empty() {
-            return chip;
-        }
-    }
-    #[cfg(target_os = "linux")]
-    return crate::linux::gpu().unwrap_or_default().to_string();
-    #[allow(unreachable_code)]
     "Default Graphics Adapter".to_string()
 }
 
 /// GPU load the way Task Manager shows it, from Windows' "GPU Engine" counter (NVIDIA, AMD and Intel all
 /// report it): per engine, the utilisation of every process except Ivy itself is summed, and the busiest
 /// engine wins. Ivy's own transcription runs the GPU near 100% for a moment and must not evict itself.
-#[cfg(windows)]
 struct GpuLoad {
     query: isize,
     counter: isize,
 }
 
-#[cfg(windows)]
 impl GpuLoad {
     fn open() -> Option<Self> {
         use windows::core::w;
@@ -183,7 +179,6 @@ impl GpuLoad {
     }
 }
 
-#[cfg(windows)]
 impl Drop for GpuLoad {
     fn drop(&mut self) {
         unsafe {
@@ -192,7 +187,6 @@ impl Drop for GpuLoad {
     }
 }
 
-#[cfg(windows)]
 /// Programs that may be full screen while the user still wants to dictate (Yash, 2026-10-06: "if I full
 /// screen Brave, Ivy should not close"): browsers, terminals, editors, and the desktop/Explorer.
 const KEEP_AWAKE_IN_FULL_SCREEN: &[&str] = &[
@@ -203,7 +197,6 @@ const KEEP_AWAKE_IN_FULL_SCREEN: &[&str] = &[
 
 /// True when Windows itself reports a full-screen app in front (the signal it uses to hold back
 /// notifications: a game, a full-screen video player, a slideshow) and that app isn't on the keep-awake list.
-#[cfg(windows)]
 fn fullscreen_app_in_front() -> bool {
     use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -216,7 +209,6 @@ fn fullscreen_app_in_front() -> bool {
 }
 
 /// What the monitor tells Ivy.
-#[cfg_attr(not(windows), allow(dead_code))] // the monitor only runs on Windows
 pub enum Event {
     /// A full-screen app came to the front: unload the model, stop listening for the hotkey, stay silent.
     Sleep,
@@ -247,18 +239,9 @@ where
     S: Fn() -> (bool, u32, bool) + Send + 'static,
     F: Fn(Event) -> bool + Send + Sync + 'static,
 {
-    // Windows only: full-screen detection and GPU load come from Windows' own counters. On a Mac or Linux neither
-    // rule applies (Settings hides the switch there).
-    #[cfg(not(windows))]
-    {
-        drop((settings, on_event));
-        return;
-    }
-    #[allow(unreachable_code)]
     std::thread::Builder::new()
         .name("ivy-gpu-monitor".to_string())
         .spawn(move || {
-            #[cfg(windows)]
             {
                 let load = GpuLoad::open();
                 if load.is_none() {

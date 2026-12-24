@@ -1,74 +1,48 @@
 import React from 'react';
 import { HardwareMode } from '../types';
-import { IS_WINDOWS } from '../utils/platform';
+import { HoneyTabs } from './HoneyControls';
 
-interface ModeCombo {
-  title: string;
-  points: string[];
-}
+// What each mode does in practice, in plain words: the picker in the setup wizard and in Settings, and the
+// confirmation before switching. Times are for Ivy's own model.
 
-// GPU vs CPU for Ivy's one model (lite: Qwen3-ASR-1.7B, fine-tuned). Times are measured
-// (IVY.md section 23.7 and the lab's 60-second paragraph timing), not estimates.
-const COMBOS: Record<HardwareMode, ModeCombo> = {
+const COMBOS: Record<HardwareMode, { title: string; when: string; points: string[] }> = {
   gpu: {
     title: 'GPU',
-    points: [
-      'Runs on your graphics card (NVIDIA, AMD or Intel, through Vulkan).',
-      'A 1-minute dictation is ready in about 2 seconds; a short one in a fraction of a second.',
-      // GPU sharing (busy GPU, full-screen apps) reads Windows' own counters (gpu_monitor.rs); the battery rule is everywhere.
-      IS_WINDOWS
-        ? 'On battery, or when games and other apps keep the GPU busy, Ivy quietly moves to CPU by itself, with no pop-up over your game.'
-        : 'On battery, Ivy switches to CPU by itself.',
-    ],
+    when: 'Best if you have a graphics card',
+    points: ['A 1-minute dictation is ready in about 2 seconds.', 'Moves to the CPU by itself on battery and while a game needs the card.'],
   },
   cpu: {
     title: 'CPU',
-    points: [
-      'Runs on your processor. Works on any PC, no graphics memory used.',
-      'A short dictation takes 2 to 5 seconds; a 1-minute one about 10 to 20 seconds.',
-      'Same model and same results as GPU, just slower.',
-    ],
+    when: 'Works on any PC',
+    points: ['A 1-minute dictation takes about 10 to 20 seconds.', 'Uses no graphics memory. Same words, just slower.'],
   },
 };
 
-export const modeCombo = (hardwareMode: HardwareMode): ModeCombo => COMBOS[hardwareMode];
+export const modeCombo = (mode: HardwareMode) => COMBOS[mode];
 
-export const ModeMatrix: React.FC<{ hardwareMode: HardwareMode }> = ({ hardwareMode }) => (
-  <div className="flex flex-col gap-2.5 text-left">
-    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-      {(['gpu', 'cpu'] as HardwareMode[]).map((h) => {
-        const active = h === hardwareMode;
-        const combo = COMBOS[h];
-        return (
-          <div
-            key={h}
-            className={`rounded-xl p-3 border flex flex-col gap-1.5 transition-colors ${
-              active ? 'bg-[#FF6B00]/10 border-[#FF6B00]/60' : 'bg-white/[0.02] border-white/[0.08]'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className={`text-[11.5px] font-bold ${active ? 'text-[#FFA133]' : 'text-white/80'}`}>
-                {combo.title}
-              </span>
-              {active && (
-                <span className="px-1.5 py-0.5 rounded-full text-[9.5px] font-bold uppercase tracking-wider bg-[#FF6B00]/20 text-[#FFA133] border border-[#FF6B00]/30">
-                  Your setup
-                </span>
-              )}
-            </div>
-            <ul className="flex flex-col gap-1">
-              {combo.points.map((point) => (
-                <li key={point} className={`text-[11px] leading-snug ${active ? 'text-white/75' : 'text-white/45'}`}>
-                  • {point}
-                </li>
-              ))}
-            </ul>
-          </div>
-        );
-      })}
-    </div>
-    <p className="text-[10.5px] text-white/40 leading-relaxed">
-      Both apply your self-corrections ("no wait", "sorry, I mean") and your tone. Touch Up (offered after a paste) fixes misspelled words.
-    </p>
-  </div>
+export const ModeMatrix: React.FC<{ hardwareMode: HardwareMode; onPick: (mode: HardwareMode) => void; gpuOff?: string }> = ({ hardwareMode, onPick, gpuOff }) => (
+  <HoneyTabs
+    label="Where Ivy runs"
+    value={hardwareMode}
+    onPick={onPick}
+    round={18}
+    className="w-full gap-3"
+    itemClass="flex-1 min-w-0 px-6 py-5 rounded-[18px] flex flex-col text-left bg-white/[0.05] !whitespace-normal"
+    items={(['gpu', 'cpu'] as HardwareMode[]).map((id) => ({
+      id,
+      disabled: id === 'gpu' && !!gpuOff,
+      title: id === 'gpu' ? gpuOff : undefined,
+      label: (
+        <>
+          <span className="block text-[18px] font-semibold">{COMBOS[id].title}</span>
+          <span className="block text-[14px] font-medium">{COMBOS[id].when}</span>
+          {COMBOS[id].points.map((p) => (
+            <span key={p} className="block text-[13px] leading-snug mt-2.5">
+              {p}
+            </span>
+          ))}
+        </>
+      ),
+    }))}
+  />
 );

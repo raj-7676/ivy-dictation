@@ -13,25 +13,17 @@ mod model;
 mod rulebooks;
 pub(crate) mod gpu_monitor;
 mod modifier_hotkey;
-mod spellcheck;
 mod store;
 mod update;
 pub mod lite;
 pub mod live;
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "linux")]
-mod linux;
+mod rewrite;
 
-#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, MAX_PATH};
-#[cfg(windows)]
 use windows::Win32::System::ProcessStatus::GetModuleBaseNameW;
-#[cfg(windows)]
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
-#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    GetForegroundWindow, GetWindowThreadProcessId,
 };
 
 // Foreground window captured the instant the hotkey goes down, before our
@@ -72,7 +64,6 @@ fn is_dictation_cancelled(id: u64) -> bool {
 // Rate limiting and concurrency guards across Tauri IPC endpoints
 static LAST_SETTINGS_SAVE: AtomicU64 = AtomicU64::new(0);
 static LAST_PASTE_TIMESTAMP: AtomicU64 = AtomicU64::new(0);
-static TOUCHING_UP: AtomicBool = AtomicBool::new(false);
 static RETRYING: AtomicBool = AtomicBool::new(false);
 
 fn check_rate_limit(last_ts: &AtomicU64, min_interval_ms: u64) -> Result<(), String> {
@@ -89,14 +80,13 @@ fn check_rate_limit(last_ts: &AtomicU64, min_interval_ms: u64) -> Result<(), Str
 }
 
 /// The in-flight dictation, alive between hotkey-down and hotkey-up. The
-/// mic stream and the app/tone context captured at press time both need to
+/// mic stream and the app name captured at press time both need to
 /// survive until release, when the real transcribe+cleanup+paste pipeline
 /// runs.
 struct PendingDictation {
     id: u64,
     recorder: audio::Recorder,
     active_app: String,
-    tone_preset: String,
     // Captured once, at this dictation's own hotkey-down — not read from
     // the shared `LAST_EXTERNAL_HWND` global at paste time, which a second,
     // overlapping dictation could have already overwritten by then.
@@ -146,9 +136,8 @@ static STARTING_DICTATION: AtomicBool = AtomicBool::new(false);
 // everywhere else (e.g. window closed to tray mid-wizard).
 static WIZARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-// Why the dictation shortcut doesn't work, when registering it at startup failed because another app holds it (on a
-// Mac, Raycast, Alfred and ChatGPT all default to Option + Space). The main window shows it until a shortcut is
-// saved that registers.
+// Why the dictation shortcut doesn't work, when registering it at startup failed because another app holds it. The
+// main window shows it until a shortcut is saved that registers.
 static HOTKEY_PROBLEM: Mutex<Option<String>> = Mutex::new(None);
 
 // The real global shortcut registered for "paste Ivy's held-back text" (see
@@ -221,12 +210,17 @@ const TAP_THRESHOLD_MS: u64 = 400;
 const DOUBLE_PRESS_WINDOW_MS: u64 = 1000;
 
 // The window Ivy's last real paste went into — set only when `paste_text`
-// sent a genuine Ctrl+V into a real foreground window. Touch Up uses it to
-// swap its corrected text into that same window, and consumes it.
-struct LastPaste {
-    target_hwnd: isize,
-}
-static LAST_PASTE: Mutex<Option<LastPaste>> = Mutex::new(None);
+// sent a genuine Ctrl+V into a real foreground window. The slider swaps its
+// versions into that same window (`set_text_tone`).
+static LAST_PASTE: Mutex<Option<isize>> = Mutex::new(None);
+
+/// The versions of the last dictation the overlay's slider has shown, by session id: "original" (what Ivy typed)
+/// first, then the ones written so far. In memory only; History keeps the version that is in the app.
+static VERSIONS: Mutex<(String, Vec<(String, String)>)> = Mutex::new((String::new(), Vec::new()));
+/// Goes up with every pick on the slider and every new dictation, so an older rewrite stops at its next word.
+static TONE_PICK: AtomicU64 = AtomicU64::new(0);
+/// One swap at a time.
+static SWAPPING: Mutex<()> = Mutex::new(());
 
 /// The user's clipboard from before Ivy swapped a transcript in: text, an image (a screenshot) or
 /// copied files, so none of them is lost by dictating. Other formats (rich text, HTML) come back as
@@ -298,9 +292,8 @@ fn default_manual_paste_hotkey() -> String {
     "Alt + V".to_string()
 }
 
-/// The dictation key a new install starts with. Linux: Ctrl + Shift, because Alt + Space opens the window menu on
-/// GNOME, Cinnamon and Xfce (KRunner on KDE), and on Wayland no app may take a key from the desktop at all.
-const DEFAULT_HOTKEY: &str = if cfg!(target_os = "linux") { "Ctrl + Shift" } else { "Alt + Space" };
+/// The dictation key a new install starts with.
+const DEFAULT_HOTKEY: &str = "Alt + Space";
 
 fn default_onboarding_completed() -> bool {
     false
@@ -314,8 +307,6 @@ fn default_history_days() -> u32 {
 #[serde(rename_all = "camelCase")]
 struct SettingsConfig {
     hotkey: String,
-    active_tone_preset: String,
-    preset_apps: HashMap<String, Vec<String>>,
     personal_dictionary: Vec<String>,
     selected_mic: String,
     available_mics: Vec<String>,
@@ -414,35 +405,8 @@ fn apply_snippets(text: &str, snippets: &[Snippet]) -> String {
 
 impl Default for SettingsConfig {
     fn default() -> Self {
-        // Programs, picked by their .exe (Yash, 2026-10-06: names were confusing and often didn't match); on
-        // macOS by their .app bundle, on Linux by their window class.
-        let list = |apps: &[&str]| apps.iter().map(|a| a.to_string()).collect::<Vec<_>>();
-        let mut preset_apps = HashMap::new();
-        #[cfg(windows)]
-        {
-            preset_apps.insert("Casual".to_string(), list(&["WhatsApp.exe", "Discord.exe", "Telegram.exe"]));
-            preset_apps.insert("Standard".to_string(), list(&["Code.exe", "Notion.exe", "WindowsTerminal.exe"]));
-            preset_apps.insert("Professional".to_string(), list(&["OUTLOOK.EXE", "olk.exe", "slack.exe", "ms-teams.exe", "WINWORD.EXE"]));
-        }
-        #[cfg(target_os = "macos")]
-        {
-            preset_apps.insert("Casual".to_string(), list(&["WhatsApp.app", "Discord.app", "Telegram.app", "Messages.app"]));
-            preset_apps.insert("Standard".to_string(), list(&["Visual Studio Code.app", "Notion.app", "Terminal.app"]));
-            preset_apps.insert(
-                "Professional".to_string(),
-                list(&["Microsoft Outlook.app", "Mail.app", "Slack.app", "Microsoft Teams.app", "Microsoft Word.app"]),
-            );
-        }
-        #[cfg(target_os = "linux")]
-        {
-            preset_apps.insert("Casual".to_string(), list(&["discord", "TelegramDesktop", "Signal"]));
-            preset_apps.insert("Standard".to_string(), list(&["Code", "Gnome-terminal", "konsole"]));
-            preset_apps.insert("Professional".to_string(), list(&["thunderbird", "Slack", "teams-for-linux", "libreoffice-writer"]));
-        }
         Self {
             hotkey: DEFAULT_HOTKEY.to_string(),
-            active_tone_preset: "Standard".to_string(),
-            preset_apps,
             personal_dictionary: vec![],
             snippets: vec![],
             // Empty means "system default input device" — resolved for
@@ -477,7 +441,6 @@ struct DictationSession {
     created_at: i64,
     duration: String,
     duration_sec: f64,
-    tone_preset: String,
     app_target: String,
     words_count: u32,
     audio_duration: f64,
@@ -495,22 +458,11 @@ struct DictationSession {
     title: Option<String>,
 }
 
-#[derive(Serialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct ActiveContext {
-    active_app: String,
-    tone_preset: String,
-}
-
-/// `ivy://hotkey-down`: the app in front and its tone, and whether this press is the setup wizard's practice (the
-/// wizard is open and Ivy's own window is in front). The wizard goes by this on Linux, where the page's own focus
-/// read false while the shortcut was held (a tester's PC, 2026-10-10).
+/// `ivy://hotkey-down`: the app in front.
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct HotkeyDown {
-    #[serde(flatten)]
-    context: ActiveContext,
-    for_wizard: bool,
+    active_app: String,
     /// Matches `DictationComplete::dictation_id`: the capsule shows only the newest dictation's result.
     dictation_id: u64,
 }
@@ -873,13 +825,6 @@ fn models_dir(app: &tauri::AppHandle) -> std::path::PathBuf {
     if cfg!(debug_assertions) {
         return std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models");
     }
-    // On macOS the app is a signed, read-only bundle (and may run from the disk image), so the downloaded model
-    // lives with Ivy's data in ~/Library/Application Support/app.ivy.dictation/models. On Linux the package's
-    // files belong to root, so the same goes for ~/.local/share/app.ivy.dictation/models.
-    #[cfg(not(windows))]
-    if let Ok(dir) = app.path().app_local_data_dir() {
-        return dir.join("models");
-    }
     app.path().resource_dir().unwrap_or_default().join("models")
 }
 
@@ -993,11 +938,9 @@ fn repoint_audio(path: &str, old_audio: &std::path::Path, new_audio: &std::path:
 #[cfg(test)]
 mod migrate_tests {
     use super::repoint_audio;
-    #[cfg(windows)]
     use std::path::Path;
 
     #[test]
-    #[cfg(windows)]
     fn moves_recordings_saved_in_roaming_and_leaves_others() {
         let old = Path::new(r"C:\Users\a\AppData\Roaming\app.ivy.dictation\audio");
         let new = Path::new(r"C:\Users\a\AppData\Local\app.ivy.dictation\audio");
@@ -1009,27 +952,11 @@ mod migrate_tests {
         assert_eq!(repoint_audio("", old, new), None);
     }
 
-    // The same with the platform's own separators (Roaming and Local are one folder on macOS, so the move never
-    // runs there, but the path logic must still hold).
-    #[test]
-    fn repoints_with_native_paths() {
-        let base = std::env::temp_dir();
-        let (old, new) = (base.join("Roaming").join("audio"), base.join("Local").join("audio"));
-        let moved = repoint_audio(old.join("s-1.wav").to_str().unwrap(), &old, &new);
-        assert_eq!(moved.as_deref(), new.join("s-1.wav").to_str());
-        assert_eq!(repoint_audio(new.join("s-2.wav").to_str().unwrap(), &old, &new), None);
-    }
 }
 
-// Windows process/window helpers — best-effort app identification for tone
-// presets. Falls back to "Desktop" if anything fails; never panics the
-// hotkey path over an identification miss.
-//
-// Two labels on purpose. Tone matching needs the window title: several default tone-preset apps
-// (Instagram, Gmail, Notion, Figma, Linear) are only ever browser tabs. But a title can carry a document
-// name or page content, so it is used in memory for that match only; what is shown and saved in history is
-// just the program's name (`foreground_app_label`).
-#[cfg(windows)]
+// Best-effort app identification. Falls back to "Desktop" if anything fails; never panics the hotkey path over an
+// identification miss. Only the program's name is ever read, never the window title: a title can carry a document
+// name or page content.
 fn exe_name_for_pid(pid: u32) -> String {
     if pid == 0 {
         return String::new();
@@ -1048,28 +975,11 @@ fn exe_name_for_pid(pid: u32) -> String {
     }
 }
 
-/// What tone presets match against: the foreground window's title, else its program name.
-#[cfg(windows)]
-fn foreground_tone_label() -> String {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return "Desktop".to_string();
-        }
-        let mut title_buf = [0u16; 512];
-        let len = GetWindowTextW(hwnd, &mut title_buf);
-        let title = String::from_utf16_lossy(&title_buf[..len.max(0) as usize]);
-        if title.trim().is_empty() { foreground_app_label() } else { title }
-    }
-}
-
 /// The foreground program's name for the capsule and history ("Brave", "Notepad"), never a window title.
-#[cfg(windows)]
 fn foreground_app_label() -> String {
     app_name_from_exe(&foreground_exe_name())
 }
 
-#[cfg(any(windows, test))]
 fn app_name_from_exe(exe: &str) -> String {
     let name = exe.trim();
     let name = name.strip_suffix(".exe").or_else(|| name.strip_suffix(".EXE")).unwrap_or(name);
@@ -1093,8 +1003,7 @@ mod app_name_tests {
     }
 }
 
-/// The foreground window's program, e.g. "brave.exe" ("" if unknown). Tone app lists match on this.
-#[cfg(windows)]
+/// The foreground window's program, e.g. "brave.exe" ("" if unknown).
 fn foreground_exe_name() -> String {
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -1107,7 +1016,6 @@ fn foreground_exe_name() -> String {
     }
 }
 
-#[cfg(windows)]
 fn capture_foreground_hwnd() -> isize {
     unsafe { GetForegroundWindow().0 as isize }
 }
@@ -1123,7 +1031,6 @@ fn capture_foreground_hwnd() -> isize {
 // means a real Explorer text field (address bar, a file being renamed) also
 // falls back to clipboard-only — a deliberate, narrow trade-off for an
 // uncommon case, in exchange for never showing this specific confusing lie.
-#[cfg(windows)]
 fn is_explorer_shell(hwnd: isize) -> bool {
     if hwnd == 0 {
         return false;
@@ -1140,7 +1047,6 @@ fn is_explorer_shell(hwnd: isize) -> bool {
 // "Pasted to Nexus" (Yash, 2026-10-07). A Win32 caret settles it for native apps; otherwise UI Automation
 // asks for the focused element. Unknown (UI Automation fails, or focus sits in another process) counts as
 // a text field, which is how every paste worked before this check.
-#[cfg(windows)]
 fn has_text_focus(hwnd: isize) -> bool {
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
     use windows::Win32::UI::Accessibility::{
@@ -1176,102 +1082,10 @@ fn has_text_focus(hwnd: isize) -> bool {
     }
 }
 
-// macOS: the foreground "window" is the app in front, identified by its process id (src/macos.rs). Same two
-// labels as on Windows: the window title for tone matching only, the app's name for the capsule and history.
-#[cfg(target_os = "macos")]
-fn foreground_app_label() -> String {
-    let name = macos::app_name(macos::frontmost_pid());
-    if name.is_empty() { "Desktop".to_string() } else { name }
-}
-#[cfg(target_os = "macos")]
-fn foreground_tone_label() -> String {
-    let title = macos::window_title(macos::frontmost_pid());
-    if title.trim().is_empty() { foreground_app_label() } else { title }
-}
-/// The app in front as its bundle is named on disk, e.g. "Slack.app" ("" if unknown). Tone app lists match on this.
-#[cfg(target_os = "macos")]
-fn foreground_exe_name() -> String {
-    macos::app_bundle_name(macos::frontmost_pid())
-}
-#[cfg(target_os = "macos")]
-fn capture_foreground_hwnd() -> isize {
-    macos::frontmost_pid() as isize
-}
-
-// Finder (the desktop and its folder windows) has no text box except while renaming or searching, so it gets an
-// honest "couldn't paste" instead of a Cmd+V into nothing, like explorer.exe on Windows (`is_explorer_shell`). Any
-// other app counts as a text box, which is how every paste on Windows worked before UI Automation could tell.
-// ponytail: only Finder is asked; extend the role check to other apps if "Pasted to X" shows up where nothing was typed.
-#[cfg(target_os = "macos")]
-fn has_text_focus(pid: isize) -> bool {
-    let pid = pid as i32;
-    if macos::app_bundle_id(pid) != "com.apple.finder" {
-        return true;
-    }
-    matches!(macos::focused_role(pid).as_deref(), Some("AXTextField" | "AXTextArea" | "AXComboBox"))
-}
-
-// Linux: the window in front is an X11 window id (src/linux.rs), or `linux::WAYLAND_APP` for an app on Wayland that
-// Ivy can't see. The same two labels as on Windows; an app Ivy can't see has no name (the capsule then says "Pasted").
-#[cfg(target_os = "linux")]
-fn foreground_app_label() -> String {
-    match linux::foreground() {
-        linux::WAYLAND_APP => String::new(),
-        // The desktop's own window (its icons) belongs to a helper program ("Gjs" on Ubuntu), not an app.
-        w if linux::is_desktop(w) => "Desktop".to_string(),
-        w => {
-            let name = linux::app_label(w);
-            if name.is_empty() { "Desktop".to_string() } else { name }
-        }
-    }
-}
-#[cfg(target_os = "linux")]
-fn foreground_tone_label() -> String {
-    let title = linux::window_title(linux::foreground());
-    if title.trim().is_empty() { foreground_app_label() } else { title }
-}
-/// The program in front as its window class names it, e.g. "Slack" ("" if unknown). Tone app lists match on this.
-#[cfg(target_os = "linux")]
-fn foreground_exe_name() -> String {
-    linux::window_class(linux::foreground())
-}
-#[cfg(target_os = "linux")]
-fn capture_foreground_hwnd() -> isize {
-    linux::foreground()
-}
-// The desktop's icon window takes no typing, like Explorer's.
-#[cfg(target_os = "linux")]
-fn is_explorer_shell(hwnd: isize) -> bool {
-    linux::is_desktop(hwnd)
-}
-#[cfg(target_os = "macos")]
-fn is_explorer_shell(_hwnd: isize) -> bool {
-    false
-}
-
-/// Ivy's own windows as foreground ids (`capture_foreground_hwnd`): the capsule's and the main window's handles
-/// on Windows. On macOS the id is the app's process id, so both are Ivy's own.
+/// Ivy's own windows as foreground ids (`capture_foreground_hwnd`): the capsule's and the main window's handles.
 fn own_window_ids(app: &tauri::AppHandle) -> (isize, isize) {
-    #[cfg(windows)]
-    {
-        let hwnd = |label: &str| app.get_webview_window(label).and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize).unwrap_or(0);
-        (hwnd("capsule"), hwnd("main"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = app;
-        let own = std::process::id() as isize;
-        (own, own)
-    }
-    // Linux: Tauri doesn't hand out X11 window ids, so the window in front is Ivy's when Ivy's process owns it (the
-    // capsule never takes focus, so that's the main window). -2 matches no window.
-    #[cfg(target_os = "linux")]
-    {
-        let _ = app;
-        let fg = linux::foreground();
-        let own = if linux::is_own(fg) { fg } else { -2 };
-        (own, own)
-    }
+    let hwnd = |label: &str| app.get_webview_window(label).and_then(|w| w.hwnd().ok()).map(|h| h.0 as isize).unwrap_or(0);
+    (hwnd("capsule"), hwnd("main"))
 }
 
 fn code_for_letter(c: char) -> Option<Code> {
@@ -1309,19 +1123,9 @@ fn code_for_digit(c: char) -> Option<Code> {
 /// one or freeing it up in whatever app/OS feature is holding it.
 fn describe_register_failure(spec: &str, e: impl std::fmt::Display) -> String {
     let msg = e.to_string();
-    #[cfg(not(target_os = "macos"))]
     let (taken, spec) = (msg.to_lowercase().contains("already registered"), spec.to_string());
-    // macOS's RegisterEventHotKey fails when another app holds the combination (Alfred and ChatGPT use Option + Space).
-    #[cfg(target_os = "macos")]
-    let (taken, spec) = (msg.contains("RegisterEventHotKey failed"), spec.replace("Alt", "Option").replace("Ctrl", "Control"));
     if taken {
-        #[cfg(windows)]
         let owner = "on this PC (another app or a Windows shortcut)";
-        #[cfg(target_os = "macos")]
-        let owner = "on this Mac (another app or a macOS shortcut)";
-        // Alt + Space is the window menu on GNOME, Cinnamon and Xfce, and KRunner on KDE.
-        #[cfg(target_os = "linux")]
-        let owner = "on this PC (another app, or your desktop's own shortcuts)";
         format!(
             "\"{spec}\" is already bound to something else {owner}. Pick a different key, or free this one up in that app's settings first."
         )
@@ -1405,9 +1209,6 @@ fn apply_hotkey_binding(
         }
         return Ok(());
     }
-    if !can_claim_keys() {
-        return Err(format!("On Wayland no app can take \"{new_spec}\" from your desktop. Ctrl + Shift works in every app."));
-    }
     let new_shortcut = parse_hotkey(new_spec).ok_or_else(|| format!("Couldn't understand the shortcut \"{new_spec}\""))?;
     app.global_shortcut()
         .register(new_shortcut)
@@ -1423,36 +1224,6 @@ fn apply_hotkey_binding(
     Ok(())
 }
 
-/// Whether Ivy may claim a key combination for itself (Alt + Space, Alt + V). Not on a Wayland desktop: there only
-/// Ctrl + Shift works, which ivy-keys watches without taking it from anyone (src/linux.rs).
-fn can_claim_keys() -> bool {
-    #[cfg(target_os = "linux")]
-    return !linux::is_wayland();
-    #[cfg(not(target_os = "linux"))]
-    true
-}
-
-/// The tone for a dictation (Yash, 2026-10-06): three modes. A program the user added to a mode's list
-/// always gets that mode; every other app gets the mode clicked on the Tone screen, at once. List entries
-/// ending in ".exe" (Windows) or ".app" (macOS), and every entry on Linux (a window class such as "Slack"), match
-/// the foreground program exactly; older name entries match the window title.
-fn tone_for_label(settings: &SettingsConfig, title: &str, exe: &str) -> String {
-    let title = title.to_lowercase();
-    for tone in ["Casual", "Professional", "Standard"] {
-        if let Some(apps) = settings.preset_apps.get(tone) {
-            let hit = apps.iter().any(|a| {
-                let a = a.trim().to_lowercase();
-                let program = cfg!(target_os = "linux") || a.ends_with(".exe") || a.ends_with(".app");
-                if program { !a.is_empty() && a.eq_ignore_ascii_case(exe) } else { !a.is_empty() && title.contains(&a) }
-            });
-            if hit {
-                return tone.to_string();
-            }
-        }
-    }
-    settings.active_tone_preset.clone()
-}
-
 #[tauri::command]
 fn get_settings(app: tauri::AppHandle) -> SettingsConfig {
     load_settings(&app)
@@ -1464,7 +1235,6 @@ fn get_settings(app: tauri::AppHandle) -> SettingsConfig {
 // settings save over it.
 fn sync_autostart(app: &tauri::AppHandle, enabled: bool) {
     use tauri_plugin_autostart::ManagerExt;
-    #[cfg(windows)]
     if store::is_packaged() {
         store::set_startup_task(enabled);
         return;
@@ -1475,7 +1245,6 @@ fn sync_autostart(app: &tauri::AppHandle, enabled: bool) {
         log::warn!("Ivy: couldn't sync launch-at-startup registration: {e}");
         return;
     }
-    #[cfg(windows)]
     if enabled {
         quote_autostart_entry(app);
     }
@@ -1483,7 +1252,6 @@ fn sync_autostart(app: &tauri::AppHandle, enabled: bool) {
 
 /// The autostart plugin writes Ivy's Run entry with the exe path unquoted. With a space in the path (a
 /// Windows user name like "Jane Doe"), Windows would first try to run C:\Users\Jane.exe. Rewrites it quoted.
-#[cfg(windows)]
 fn quote_autostart_entry(app: &tauri::AppHandle) {
     use winreg::{enums::*, RegKey};
     let Ok(exe) = std::env::current_exe() else { return };
@@ -1504,10 +1272,6 @@ fn validate_settings(s: &SettingsConfig) -> Result<(), String> {
     }
     if s.hotkey.len() > 64 || s.manual_paste_hotkey.len() > 64 {
         return Err("hotkey string exceeds maximum allowable length (64 chars)".into());
-    }
-    let valid_tones = ["Casual", "Standard", "Professional"];
-    if !valid_tones.contains(&s.active_tone_preset.as_str()) {
-        return Err("invalid tone preset: must be Casual, Standard, or Professional".into());
     }
     // Only "gpu"/"cpu" are real — `HardwareMode` on the frontend only ever
     // offers those two, and `should_use_gpu`/`get_hardware_status` only
@@ -1541,13 +1305,6 @@ fn validate_settings(s: &SettingsConfig) -> Result<(), String> {
         if word.len() > 100 {
             return Err("personal dictionary word exceeds maximum length (100 chars)".into());
         }
-    }
-    if s.preset_apps.len() > 3
-        || s.preset_apps.iter().any(|(tone, apps)| {
-            !valid_tones.contains(&tone.as_str()) || apps.len() > 200 || apps.iter().any(|a| a.len() > 256)
-        })
-    {
-        return Err("Per-app tones: up to 200 apps per tone, 256 characters each.".into());
     }
     if s.available_mics.len() > 64 || s.available_mics.iter().any(|m| m.len() > 256) {
         return Err("microphone list too long".into());
@@ -1600,14 +1357,11 @@ fn save_settings(app: tauri::AppHandle, settings: SettingsConfig) -> Result<(), 
     }
     // GPU <-> CPU: load the model in the new place now, so the next dictation isn't the slow first one.
     if settings.hardware_mode != old_settings.hardware_mode {
-        lite::unload_engine();
+        unload_models();
         prewarm(&app);
     }
     // Long-lived windows (the capsule) are created once at startup and
-    // never poll for settings changes on their own — without this, e.g.
-    // changing Dictation Mode here left the capsule's Touch Up gate
-    // (`CapsuleWindow.tsx`'s `dictationModeRef`) stuck on whatever mode was
-    // active when it first mounted, for the rest of the session.
+    // never poll for settings changes on their own.
     let _ = app.emit("ivy://settings-updated", ());
     Ok(())
 }
@@ -1616,12 +1370,6 @@ fn save_settings(app: tauri::AppHandle, settings: SettingsConfig) -> Result<(), 
 fn get_history(app: tauri::AppHandle) -> Vec<DictationSession> {
     #[allow(unused_mut)]
     let mut sessions = load_history(&app);
-    // Linux: `timestamp` is written once, at save time, so yesterday's dictations still read "Today, 11:35 PM"
-    // (a tester's PC, 2026-10-11). It's worked out again from `created_at` whenever History is read.
-    #[cfg(target_os = "linux")]
-    for s in &mut sessions {
-        s.timestamp = format_timestamp(s.created_at);
-    }
     sessions
 }
 
@@ -1658,7 +1406,8 @@ fn clear_all_history(app: tauri::AppHandle) -> Result<(), String> {
     wipe_file(&history_path(&app));
     let _ = fs::remove_file(history_path(&app).with_extension("json.tmp"));
     write_history_atomic(&app, &[]);
-    // The copy held in memory for Alt + V, and Touch Up's record of the last paste.
+    // The copy held in memory for Alt + V, the slider's versions, and the record of the last paste.
+    *VERSIONS.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
     *MANUAL_PASTE_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *LAST_PASTE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     debug_log(&app, "clear all: recordings and transcripts wiped");
@@ -1736,98 +1485,18 @@ struct DictationComplete {
     // box found) — the capsule must say "Copied", never "Pasted", when this
     // is false. Meaningless when `success` is false.
     pasted: bool,
-    /// The capsule may offer Touch Up: a real paste into a window Ivy can check again. Only false after a paste
-    /// on Linux's Wayland into an app Ivy can't see.
-    touch_up: bool,
+    /// The capsule may offer Original | Grammar | Formal: a real paste that Ivy can swap again (`can_swap`).
+    rewritable: bool,
     text: String,
 }
 
-/// How the GPU is reached, for debug.log: llama.cpp's Vulkan backend on Windows and Linux, Metal on macOS.
-const GPU_BACKEND: &str = if cfg!(target_os = "macos") { "GPU (Metal)" } else { "GPU (Vulkan)" };
-
-/// Capsule note when macOS hasn't given Ivy the Accessibility permission that pasting needs.
-#[cfg(target_os = "macos")]
-const ACCESSIBILITY_NOTICE: &str = "Allow Ivy in System Settings › Accessibility to paste";
-
-/// Capsule note on a Wayland desktop while Ivy's keyboard helper doesn't work (src/linux.rs `Helper`).
-#[cfg(target_os = "linux")]
-const KEYBOARD_NOTICE: &str = "Ivy can't paste here yet · open Ivy to fix it";
-
-/// Set when a dictation failed on the GPU (`retry_on_cpu`) or, on macOS and Linux, when the model gave garbage there in
-/// the once-per-run check (`gpu_check`); Ivy then dictates on the CPU until it restarts. On Windows it restarts itself
+/// Set when a dictation failed on the GPU (`retry_on_cpu`); Ivy then dictates on the CPU until it restarts itself
 /// (`watch_graphics_driver`).
 static GPU_BROKEN: AtomicBool = AtomicBool::new(false);
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-static GPU_CHECKED: AtomicBool = AtomicBool::new(false);
 
-/// The GPU check's two files (below) and the names its debug.log lines use.
-#[cfg(target_os = "macos")]
-const GPU_CHECK: [&str; 4] = ["metal-check.running", "metal-disabled", "Metal", "the Mac's GPU"];
-#[cfg(target_os = "linux")]
-const GPU_CHECK: [&str; 4] = ["gpu-check.running", "gpu-disabled", "Vulkan", "the GPU"];
-
-/// macOS and Linux: files for a crash during the GPU check. `GPU_CHECK[0]` exists only while the check runs; found at
-/// the next start, Ivy died inside the GPU driver, and `GPU_CHECK[1]` (holding this build's id) keeps this build on
-/// the CPU instead of crashing again at every start. A newer build tries the GPU again.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn gpu_marker(app: &tauri::AppHandle, name: &str) -> Option<std::path::PathBuf> {
-    app.path().app_local_data_dir().ok().map(|dir| dir.join(name))
-}
-
-/// Which build this is: the version plus, for a build made on GitHub, its commit.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn build_id() -> String {
-    format!("{}-{}", env!("CARGO_PKG_VERSION"), option_env!("GITHUB_SHA").unwrap_or("local"))
-}
-
-/// At start-up: a check that never finished means a crash inside the GPU driver last time.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn remember_gpu_crash(app: &tauri::AppHandle) {
-    let (Some(running), Some(disabled)) = (gpu_marker(app, GPU_CHECK[0]), gpu_marker(app, GPU_CHECK[1])) else {
-        return;
-    };
-    if running.exists() {
-        let _ = fs::write(&disabled, build_id());
-        let _ = fs::remove_file(&running);
-    }
-    if fs::read_to_string(&disabled).is_ok_and(|id| id == build_id()) {
-        GPU_BROKEN.store(true, Ordering::SeqCst);
-        GPU_CHECKED.store(true, Ordering::SeqCst);
-        debug_log(app, "Ivy stopped during its last GPU check: this build dictates on the CPU");
-    }
-}
-
-/// Proof that the model computes correctly on this GPU, from a known clip (tests/fixtures/sample.wav, "The quick
-/// brown fox jumps over the lazy dog."). GitHub's virtual Macs (an Apple5-family virtual GPU, without the simdgroup
-/// operations of real Apple silicon) write "!!!!" there; the CPU writes the sentence. Linux runs it too, for its
-/// many graphics drivers.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn gpu_check(engine: &lite::LiteEngine) -> Result<(), String> {
-    const CLIP: &[u8] = include_bytes!("../tests/fixtures/sample.wav");
-    let mut reader = hound::WavReader::new(std::io::Cursor::new(CLIP)).map_err(|e| e.to_string())?;
-    let samples: Vec<f32> = reader.samples::<i16>().map(|s| s.unwrap_or(0) as f32 / i16::MAX as f32).collect();
-    let text = engine.transcribe(&samples, &[], std::time::Duration::from_secs(20))?;
-    let heard = text.to_lowercase();
-    if heard.contains("fox") && heard.contains("dog") { Ok(()) } else { Err(format!("heard {text:?}")) }
-}
-
-/// A Mac has one chip: the model runs on its GPU through Metal, unless that GPU failed `gpu_check`. No CPU mode,
-/// battery rule or GPU sharing there (Settings and the setup wizard show neither).
-#[cfg(target_os = "macos")]
-fn should_use_gpu(_app: &tauri::AppHandle) -> bool {
-    !GPU_BROKEN.load(Ordering::SeqCst)
-}
-
-#[cfg(not(target_os = "macos"))]
 fn should_use_gpu(app: &tauri::AppHandle) -> bool {
     let settings = load_settings(app);
 
-    // Linux: no GPU llama.cpp can use (no Vulkan driver, or only software Vulkan in a virtual machine): the CPU it is,
-    // whatever the mode says (Settings shows why). The same for a GPU that failed.
-    #[cfg(target_os = "linux")]
-    if linux::gpu().is_none() {
-        return false;
-    }
     if GPU_BROKEN.load(Ordering::SeqCst) {
         return false;
     }
@@ -1854,12 +1523,18 @@ fn should_use_gpu(app: &tauri::AppHandle) -> bool {
     settings.hardware_mode == "gpu"
 }
 
+/// How long the processor may write before Ivy gives up on a dictation (16 kHz samples). Far more than any PC needs: at
+/// twice the recording's length, a slow PC (one or two slow cores) lost everything that was said (2026-12-25).
+fn processor_limit(samples: usize) -> std::time::Duration {
+    std::time::Duration::from_secs(60 + samples as u64 / 16_000 * 20)
+}
+
 /// The GPU failed (its driver was just updated or reset, or the model didn't fit): the dictation is written on the CPU
 /// instead of lost, and so are the next ones until Ivy restarts.
 fn retry_on_cpu(app: &tauri::AppHandle, models: &std::path::Path, samples: &[f32], dictionary: &[String]) -> String {
     GPU_BROKEN.store(true, Ordering::SeqCst);
     let t = Instant::now();
-    let limit = std::time::Duration::from_secs(60 + samples.len() as u64 / 16_000 * 2);
+    let limit = processor_limit(samples.len());
     match lite::engine(models, true).and_then(|e| e.transcribe(samples, dictionary, limit)) {
         Ok(text) => {
             debug_log(app, &format!("GPU failed: done on the CPU in {}ms, {} chars", t.elapsed().as_millis(), text.chars().count()));
@@ -1888,11 +1563,9 @@ impl Drop for Working {
 }
 
 /// Command-line flag of the Ivy that `watch_graphics_driver` starts, with the old one's process id after it.
-#[cfg(windows)]
 const QUIET_RESTART: &str = "--quiet-restart=";
 
 /// Every display adapter's driver version, from Windows' device list.
-#[cfg(windows)]
 fn display_driver_versions() -> String {
     use winreg::{enums::*, RegKey};
     const DISPLAY: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
@@ -1913,7 +1586,6 @@ fn display_driver_versions() -> String {
 /// When Ivy should restart itself: a minute after the graphics driver changed (its setup needs that long to settle),
 /// or once the GPU failed. Not within 10 minutes of starting for a failure, so a GPU that always fails can't make Ivy
 /// restart over and over.
-#[cfg(windows)]
 fn restart_reason(at_start: &str, now: &str, unchanged_for: std::time::Duration, gpu_failed: bool, up: std::time::Duration) -> Option<&'static str> {
     if !now.is_empty() && !at_start.is_empty() && now != at_start && unchanged_for.as_secs() >= 60 {
         Some("the graphics driver was updated")
@@ -1928,7 +1600,6 @@ fn restart_reason(at_start: &str, now: &str, unchanged_for: std::time::Duration,
 /// connection made by the old driver is dead (llama.cpp keeps it for the life of the process, so loading the model
 /// again doesn't help), and the update threw away the GPU programs; the new Ivy's practice pass builds them, instead of
 /// the user's next dictation. A dictation right after an update ended Ivy (crash of 2026-11-04) or took 5-9 s.
-#[cfg(windows)]
 fn watch_graphics_driver(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let started = Instant::now();
@@ -1946,10 +1617,10 @@ fn watch_graphics_driver(app: tauri::AppHandle) {
             let window_open = app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(true));
             let busy = window_open
                 || is_paused()
-                || !model::is_ready()
+                || !model::SPEECH.is_ready()
                 || PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_some()
                 || WORKING.load(Ordering::SeqCst) > 0
-                || [&STARTING_DICTATION, &RETRYING, &TOUCHING_UP].iter().any(|f| f.load(Ordering::SeqCst));
+                || [&STARTING_DICTATION, &RETRYING].iter().any(|f| f.load(Ordering::SeqCst));
             quiet = if busy { 0 } else { quiet + 1 };
             if quiet < 3 {
                 continue;
@@ -1974,7 +1645,6 @@ fn watch_graphics_driver(app: tauri::AppHandle) {
 
 /// True in the Ivy started by `watch_graphics_driver`. Waits for the old one to be gone first: it still holds the
 /// dictation key and the single-instance lock.
-#[cfg(windows)]
 fn is_quiet_restart() -> bool {
     use windows::Win32::System::Threading::{WaitForSingleObject, PROCESS_SYNCHRONIZE};
     let Some(pid) = std::env::args().find_map(|a| a.strip_prefix(QUIET_RESTART)?.parse::<u32>().ok()) else { return false };
@@ -1986,24 +1656,17 @@ fn is_quiet_restart() -> bool {
     }
     true
 }
-#[cfg(not(windows))]
-fn is_quiet_restart() -> bool {
-    false
-}
 
 /// Turns samples into final text: the lite engine (Qwen3-ASR-1.7B, fine-tuned by the lab; it resolves
-/// self-corrections itself), then the rulebooks for the chosen tone, then the personal dictionary. Shared by the
-/// fresh-dictation pipeline and `retry_transcription` so there's one real implementation, not two that could drift.
-/// Linux: `None` when nothing was said (no voice, or a short clip with no words in it), so there's nothing to keep
-/// or retry; `Some("")` for a longer recording the model came back empty on, worth keeping for a retry.
-/// Elsewhere every empty result is `Some("")`, kept for a retry as before.
+/// self-corrections itself), then the rulebooks, then the personal dictionary. Shared by the fresh-dictation
+/// pipeline and `retry_transcription` so there's one real implementation, not two that could drift. Empty when
+/// nothing was heard.
 fn transcribe_and_clean(
     app: &tauri::AppHandle,
     models: &std::path::Path,
     samples: &[f32],
-    tone_preset: &str,
     live_session: Option<live::LiveSession>,
-) -> Option<String> {
+) -> String {
     let prefer_gpu = should_use_gpu(app);
     // Quiet microphones: peak-normalise so soft voices reach the model at a usable level (audio::normalize_audio).
     // Both audio copies here are zeroed when this function returns (audio::Wiped).
@@ -2016,10 +1679,7 @@ fn transcribe_and_clean(
     drop(audio::Wiped(voiced_audio));
     if voice.voiced_secs < 0.25 {
         debug_log(app, &format!("no speech detected ({:.2}s voiced of {:.2}s) — nothing transcribed", voice.voiced_secs, voice.total_secs));
-        #[cfg(target_os = "linux")]
-        return None;
-        #[cfg(not(target_os = "linux"))]
-        return Some(String::new());
+        return String::new();
     }
 
     let settings = load_settings(app);
@@ -2030,7 +1690,7 @@ fn transcribe_and_clean(
         Ok(engine) => {
             let audio_secs = stt_samples.len() as u64 / 16_000;
             let timeout = if is_cpu_mode {
-                std::time::Duration::from_secs(60 + audio_secs * 2)
+                processor_limit(stt_samples.len())
             } else {
                 std::time::Duration::from_secs(30 + audio_secs / 2)
             };
@@ -2055,7 +1715,7 @@ fn transcribe_and_clean(
             };
             match live_result.unwrap_or_else(|| engine.transcribe(stt_samples, &dictionary, timeout)) {
                 Ok(text) => {
-                    let backend = if engine.is_cpu_mode { "CPU" } else { GPU_BACKEND };
+                    let backend = if engine.is_cpu_mode { "CPU" } else { "GPU (Vulkan)" };
                     debug_log(app, &format!("lite ok via {backend} in {}ms, {} chars", t_lite.elapsed().as_millis(), text.chars().count()));
                     text
                 }
@@ -2079,30 +1739,14 @@ fn transcribe_and_clean(
         }
     };
 
-    // Hallucinations book, stage B: safety net against loops, impossible speaking rate
-    #[cfg(target_os = "linux")]
-    let total_secs = voice.total_secs;
     let raw = rulebooks::hallucinations::clean_asr_text(&raw, voice);
     if raw.is_empty() {
-        // Linux: a short press with no words in it is a press without talking (room noise got past the voice check),
-        // not a failed transcription: "Didn't hear anything", nothing saved (a tester, 2026-10-10). Linux only until
-        // it's tried on Windows and a Mac.
-        #[cfg(target_os = "linux")]
-        if total_secs < NO_WORDS_SHORT_CLIP_SECS {
-            debug_log(app, &format!("no words in a {total_secs:.2}s recording — treated as nothing said"));
-            return None;
-        }
-        return Some(raw);
+        return raw;
     }
-    let formatted = rulebooks::after_model(&raw, rulebooks::Tone::from_label(tone_preset));
-    // Snippets go last, so tone, formatting and the dictionary never touch the saved text.
-    Some(apply_snippets(&apply_personal_dictionary(&formatted, &dictionary), &settings.snippets))
+    let formatted = rulebooks::after_model(&raw);
+    // Snippets go last, so formatting and the dictionary never touch the saved text.
+    apply_snippets(&apply_personal_dictionary(&formatted, &dictionary), &settings.snippets)
 }
-
-/// Linux: recordings shorter than this that the model finds no words in count as "nothing said"
-/// (`transcribe_and_clean`). Saying it again costs the user a few seconds; a longer one is kept in History for a retry.
-#[cfg(target_os = "linux")]
-const NO_WORDS_SHORT_CLIP_SECS: f32 = 3.0;
 
 fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
@@ -2576,7 +2220,7 @@ fn apply_personal_dictionary(text: &str, dictionary: &[String]) -> String {
 /// Runs on a spawned worker thread (never the shortcut-handler thread, and
 /// never touches the cpal `Recorder` — that's already been stopped and
 /// reduced to plain samples by the caller): saves the real audio, transcribes
-/// it for real (the lite model, then the tone's rulebooks), then pastes and persists — for every attempt, success or
+/// it for real (the lite model, then the rulebooks), then pastes and persists — for every attempt, success or
 /// failure, so a failure is retryable from the saved audio and never just
 /// silently drops what was recorded. The capsule only ever hears the result
 /// via `ivy://dictation-complete`.
@@ -2601,7 +2245,6 @@ fn run_dictation_pipeline(
     app: tauri::AppHandle,
     mut samples: Vec<f32>,
     active_app: String,
-    tone_preset: String,
     dictation_id: u64,
     target_hwnd: isize,
     for_wizard: bool,
@@ -2610,7 +2253,6 @@ fn run_dictation_pipeline(
     let live_session = take_live(dictation_id);
     if is_dictation_cancelled(dictation_id) {
         debug_log(&app, "pipeline aborted: dictation cancelled by user before processing");
-        bridge_capsule_show(&app, false);
         audio::zeroize_samples(&mut samples);
         return;
     }
@@ -2654,44 +2296,31 @@ fn run_dictation_pipeline(
         audio::zeroize_samples(&mut samples);
         let _ = app.emit(
             "ivy://dictation-complete",
-            DictationComplete { dictation_id, success: false, reason: String::new(), active_app, session_id: String::new(), pasted: false, touch_up: false, text: String::new() },
+            DictationComplete { dictation_id, success: false, reason: String::new(), active_app, session_id: String::new(), pasted: false, rewritable: false, text: String::new() },
         );
         return;
     }
 
     if is_dictation_cancelled(dictation_id) {
         debug_log(&app, "pipeline aborted: dictation cancelled by user before STT");
-        bridge_capsule_show(&app, false);
         audio::zeroize_samples(&mut samples);
         return;
     }
 
-    let heard = transcribe_and_clean(&app, &models, &samples, &tone_preset, live_session);
+    let text = transcribe_and_clean(&app, &models, &samples, live_session);
 
     if is_dictation_cancelled(dictation_id) {
         debug_log(&app, "pipeline aborted: dictation cancelled by user after transcription — discarding recording and history");
-        bridge_capsule_show(&app, false);
         audio::zeroize_samples(&mut samples);
         return;
     }
-
-    // Nothing said (Linux only, see `transcribe_and_clean`): the same "Didn't hear anything" as silence above, and
-    // nothing goes to History.
-    let Some(text) = heard else {
-        audio::zeroize_samples(&mut samples);
-        let _ = app.emit(
-            "ivy://dictation-complete",
-            DictationComplete { dictation_id, success: false, reason: String::new(), active_app, session_id: String::new(), pasted: false, touch_up: false, text: String::new() },
-        );
-        return;
-    };
 
     if for_wizard {
         audio::zeroize_samples(&mut samples);
         debug_log(&app, "wizard practice dictation: result sent to the wizard only (not pasted, not saved)");
         let _ = app.emit(
             "ivy://dictation-complete",
-            DictationComplete { dictation_id, success: !text.is_empty(), reason: String::new(), active_app, session_id: String::new(), pasted: false, touch_up: false, text },
+            DictationComplete { dictation_id, success: !text.is_empty(), reason: String::new(), active_app, session_id: String::new(), pasted: false, rewritable: false, text },
         );
         return;
     }
@@ -2711,7 +2340,6 @@ fn run_dictation_pipeline(
             created_at,
             duration: format_duration(duration_sec),
             duration_sec,
-            tone_preset,
             app_target: active_app.clone(),
             words_count: 0,
             audio_duration: duration_sec,
@@ -2734,7 +2362,7 @@ fn run_dictation_pipeline(
                 active_app,
                 session_id: if audio_path.is_empty() { String::new() } else { id },
                 pasted: false,
-                touch_up: false,
+                rewritable: false,
                 text: String::new(),
             },
         );
@@ -2749,7 +2377,6 @@ fn run_dictation_pipeline(
         created_at,
         duration: format_duration(duration_sec),
         duration_sec,
-        tone_preset,
         app_target: active_app.clone(),
         words_count: text.split_whitespace().count() as u32,
         audio_duration: duration_sec,
@@ -2776,26 +2403,11 @@ fn run_dictation_pipeline(
     // what the user is actually waiting on. Runs on its own thread so a
     // slow/cold model load never delays `ivy://dictation-complete` either.
     spawn_title_generation(&app, id.clone(), text.clone());
-    // Touch Up swaps the text with Ctrl+Z, after checking the pasted-into window is still in front: an app on Wayland
-    // that Ivy can't see can't be checked, so it isn't offered there.
-    #[cfg(target_os = "linux")]
-    let touch_up = pasted && target_hwnd > 0;
-    #[cfg(not(target_os = "linux"))]
-    let touch_up = pasted;
+    let rewritable = pasted && can_swap(target_hwnd, &text);
     let _ = app.emit(
         "ivy://dictation-complete",
-        DictationComplete { dictation_id, success: true, reason: String::new(), active_app, session_id: id, pasted, touch_up, text },
+        DictationComplete { dictation_id, success: true, reason: String::new(), active_app, session_id: id, pasted, rewritable, text },
     );
-    // After the result, so the capsule ends on the reason rather than on "press Option + V" (which can't paste
-    // without the permission either).
-    #[cfg(target_os = "macos")]
-    if !pasted && !macos::is_trusted() {
-        let _ = app.emit("ivy://notice", ACCESSIBILITY_NOTICE);
-    }
-    #[cfg(target_os = "linux")]
-    if !pasted && target_hwnd == linux::WAYLAND_APP && !linux::keyboard_ready() {
-        let _ = app.emit("ivy://notice", KEYBOARD_NOTICE);
-    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -2812,10 +2424,8 @@ struct RetryResult {
 /// (right after a failure) and History's retry action (any time after).
 /// Updates the existing entry in place on success, copies the result to clipboard,
 /// and pastes the result; leaves it untouched on a second failure.
-/// `from_capsule`: the capsule's own Retry button (not History's); on macOS that click made Ivy the active app, and
-/// the app the text is for comes back to the front before the paste.
 #[tauri::command]
-fn retry_transcription(app: tauri::AppHandle, id: String, from_capsule: Option<bool>) -> Result<RetryResult, String> {
+fn retry_transcription(app: tauri::AppHandle, id: String) -> Result<RetryResult, String> {
     if !is_valid_session_id(&id) {
         return Err("invalid session id format".into());
     }
@@ -2833,7 +2443,6 @@ fn retry_transcription(app: tauri::AppHandle, id: String, from_capsule: Option<b
     let sessions = load_history(&app);
     let idx = sessions.iter().position(|s| s.id == id).ok_or("no such session")?;
     let audio_path = sessions[idx].audio_path.clone();
-    let tone_preset = sessions[idx].tone_preset.clone();
     if !path_within_audio_dir(&app, &audio_path) {
         return Err("no saved audio for this session".into());
     }
@@ -2859,7 +2468,7 @@ fn retry_transcription(app: tauri::AppHandle, id: String, from_capsule: Option<b
         .collect();
 
     let models = models_dir(&app);
-    let text = transcribe_and_clean(&app, &models, &samples, &tone_preset, None).unwrap_or_default();
+    let text = transcribe_and_clean(&app, &models, &samples, None);
     
     // In-memory audio sample zeroization for sensitive speech data
     audio::zeroize_samples(&mut samples);
@@ -2881,13 +2490,6 @@ fn retry_transcription(app: tauri::AppHandle, id: String, from_capsule: Option<b
     }
     let _ = app.emit("ivy://history-updated", ());
 
-    #[cfg(target_os = "macos")]
-    if from_capsule == Some(true) {
-        let target = *LAST_EXTERNAL_HWND.lock().unwrap_or_else(|e| e.into_inner()) as i32;
-        macos::bring_to_front(target, std::time::Duration::from_millis(600), true);
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = from_capsule;
     // `paste_text` itself always ends up putting `text` on the clipboard,
     // in both its real-paste and clipboard-only-fallback paths — writing it
     // here first was redundant, and worse, clobbered the user's real
@@ -2944,107 +2546,150 @@ fn spawn_title_generation(app: &tauri::AppHandle, id: String, text: String) {
     let _ = app.emit("ivy://history-updated", ());
 }
 
-/// "Touch Up" — the user clicked the optional capsule button that appears
-/// for a few seconds right after a real paste (see `FloatingCapsule.tsx`).
-/// Never runs automatically and never adds latency to the live pipeline;
-/// it swaps the just-pasted text for a spell-fixed copy of itself
-/// (`spellcheck.rs`: typos only, never rephrasing). Nothing to fix -> nothing
-/// is swapped. Returns whether the text was swapped.
-#[tauri::command]
-fn touch_up_transcript(app: tauri::AppHandle, id: String) -> Result<bool, String> {
+/// Terminals have no undo for a paste (and Ctrl+Z means something else to the programs in them), so there the old
+/// text goes with Backspace.
+fn is_terminal(hwnd: isize) -> bool {
+    const TERMINALS: [&str; 12] = [
+        "windowsterminal.exe", "conhost.exe", "openconsole.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "mintty.exe",
+        "alacritty.exe", "wezterm-gui.exe", "putty.exe", "warp.exe", "tabby.exe",
+    ];
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(windows::Win32::Foundation::HWND(hwnd as *mut _), Some(&mut pid));
+        TERMINALS.contains(&exe_name_for_pid(pid).to_lowercase().as_str())
+    }
+}
+
+/// Whether the slider can replace `text` where it was just pasted. In a terminal only one line of ordinary length:
+/// a line break there may already have run, and programs such as Claude Code fold a long paste into one mark.
+fn can_swap(hwnd: isize, text: &str) -> bool {
+    !is_terminal(hwnd) || (!text.contains('\n') && text.chars().count() <= 600)
+}
+
+/// Original | Grammar | Formal: the user picked `tone` on the slider that shows for a few seconds after a real paste
+/// (`FloatingCapsule.tsx`). Never runs by itself, and always works from what Ivy typed first, so going back and
+/// forth never piles up changes. Swaps the pasted text for that version, in the same window. A newer pick, or a new
+/// dictation, ends it without a swap. The error is shown to the user; "needs-download" asks for the model.
+#[tauri::command(async)]
+fn set_text_tone(app: tauri::AppHandle, id: String, tone: String) -> Result<(), String> {
     if !is_valid_session_id(&id) {
         return Err("invalid session id format".into());
     }
-    if TOUCHING_UP.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        return Err("a touch up is already in progress".into());
+    const MOVED: &str = "You switched windows, so nothing was changed";
+    let pick = TONE_PICK.fetch_add(1, Ordering::SeqCst) + 1;
+    let stop = || TONE_PICK.load(Ordering::SeqCst) != pick;
+    let _one = SWAPPING.lock().unwrap_or_else(|e| e.into_inner());
+    if stop() {
+        return Ok(());
     }
-    struct TouchUpGuard;
-    impl Drop for TouchUpGuard {
-        fn drop(&mut self) {
-            TOUCHING_UP.store(false, Ordering::SeqCst);
+    let _working = Working::new();
+    let now = load_history(&app).into_iter().find(|s| s.id == id).ok_or("That dictation is gone from History")?.full_transcript;
+    let target = LAST_PASTE.lock().unwrap_or_else(|e| e.into_inner()).ok_or("Nothing was pasted")?;
+    let in_front = || unsafe { GetForegroundWindow().0 as isize == target };
+    if !in_front() {
+        return Err(MOVED.into());
+    }
+    let (original, made) = {
+        let mut v = VERSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if v.0 != id {
+            *v = (id.clone(), vec![("original".into(), now.clone())]);
         }
-    }
-    let _guard = TouchUpGuard;
-
-    let raw = {
-        let sessions = load_history(&app);
-        let session = sessions.iter().find(|s| s.id == id).ok_or("no such session")?;
-        session.full_transcript.clone()
+        (v.1[0].1.clone(), v.1.iter().find(|(t, _)| *t == tone).map(|(_, text)| text.clone()))
     };
-    if raw.trim().is_empty() {
-        return Err("no transcript to touch up".into());
-    }
-    let corrected = spellcheck::touch_up_with(&raw, &load_settings(&app).personal_dictionary);
-    if corrected == raw {
-        return Ok(false); // no typos: leave the pasted text alone
-    }
-
-    // Peek (not consume) — if the window has already changed since the
-    // original paste, `LAST_PASTE` is left alone; only take it once we're
-    // actually committing to the swap below.
-    let target_hwnd = LAST_PASTE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|lp| lp.target_hwnd);
-    let Some(target_hwnd) = target_hwnd else {
-        return Err("nothing was pasted for this dictation, nothing to touch up".into());
+    let next = match made {
+        Some(text) => text,
+        None => {
+            let how = rewrite::Tone::from_label(&tone).ok_or("unknown tone")?;
+            if !model::REWRITE.is_ready() {
+                let s = model::REWRITE.status();
+                return Err(match s.state {
+                    "missing" | "failed" => "needs-download".into(),
+                    _ if s.total > 0 => format!("Grammar and Formal are still downloading \u{b7} {}%", s.done * 100 / s.total),
+                    _ => "Grammar and Formal are still downloading".to_string(),
+                });
+            }
+            let t = Instant::now();
+            let dictionary = load_settings(&app).personal_dictionary;
+            let Some(text) = rewrite::rewrite(&rewrite_file(&app), !should_use_gpu(&app), how, &original, &dictionary, &stop)? else {
+                debug_log(&app, &format!("slider: {tone} stopped after {}ms", t.elapsed().as_millis()));
+                return Ok(());
+            };
+            let text = apply_personal_dictionary(&text, &dictionary);
+            debug_log(&app, &format!("slider: {tone} written in {}ms, {} -> {} chars", t.elapsed().as_millis(), original.chars().count(), text.chars().count()));
+            let mut v = VERSIONS.lock().unwrap_or_else(|e| e.into_inner());
+            if v.0 == id {
+                v.1.push((tone.clone(), text.clone()));
+            }
+            text
+        }
     };
-    #[cfg(target_os = "macos")]
-    if !macos::is_trusted() {
-        return Err("Ivy needs Accessibility permission to swap the text (System Settings › Privacy & Security › Accessibility)".into());
-    }
-    #[cfg(windows)]
-    let same_window = unsafe { GetForegroundWindow().0 as isize == target_hwnd };
-    // The Touch Up click made Ivy the active app: the app the text went to is brought back to the front first.
-    #[cfg(target_os = "macos")]
-    let same_window = macos::bring_to_front(target_hwnd as i32, std::time::Duration::from_millis(600), true);
-    // Linux: only an X11 window can be checked (a Wayland app reads as WAYLAND_APP, never offered Touch Up). The
-    // capsule never takes focus, so the click didn't move it.
-    #[cfg(target_os = "linux")]
-    let same_window = target_hwnd > 0 && linux::foreground() == target_hwnd;
-    if !same_window {
-        return Err("switched to a different window since the paste — can't safely swap the text there".into());
+    if stop() || next == now {
+        return Ok(());
     }
 
-    // Re-check focus right before sending keys, the same race `paste_text`'s own
-    // "re-check right before sending keys" guards against for a fresh paste.
-    #[cfg(windows)]
-    let still_same_window = unsafe { GetForegroundWindow().0 as isize == target_hwnd };
-    #[cfg(target_os = "macos")]
-    let still_same_window = macos::frontmost_pid() as isize == target_hwnd;
-    #[cfg(target_os = "linux")]
-    let still_same_window = linux::foreground() == target_hwnd;
-    if !still_same_window {
-        return Err("switched to a different window while touching up — can't safely swap the text there".into());
+    // Everything that could stop the paste is checked before the old text goes.
+    if !in_front() || !has_text_focus(target) {
+        return Err(MOVED.into());
     }
-
-    // Now committing: consume the original paste record for the Ctrl+Z below.
-    let Some(last) = LAST_PASTE.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-        return Err("nothing was pasted for this dictation, nothing to touch up".into());
-    };
     release_held_modifiers();
-    let undone = send_ctrl_key(0x5A); // VK_Z
-    if !undone {
-        // Put the original record back — the undo never happened, so a later Touch Up can still try.
-        *LAST_PASTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(last);
-        return Err("couldn't undo the original paste".into());
+    let gone = if is_terminal(target) { send_backspaces(now.chars().count()) } else { send_ctrl_key(0x5A) }; // VK_Z
+    if !gone {
+        return Err("Couldn't take the old text back".into());
+    }
+    if !paste_text(next.clone(), Some(target)) {
+        debug_log(&app, "slider: the old text is gone, but the new one didn't paste (Alt + V has it)");
+        return Err("Couldn't paste it. Press Alt + V to get it".into());
     }
 
-    let pasted = paste_text(corrected.clone(), Some(target_hwnd));
-    if !pasted {
-        debug_log(&app, "touch-up: undo succeeded but re-paste failed — original text is gone from the target window");
-        return Err("undid the original text but couldn't paste the touched-up version — check the target window".into());
-    }
-
-    let _guard_h = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut sessions = load_history(&app);
     if let Some(s) = sessions.iter_mut().find(|s| s.id == id) {
-        s.full_transcript = corrected.clone();
-        s.preview = char_safe_preview(&corrected);
-        s.words_count = corrected.split_whitespace().count() as u32;
+        s.preview = char_safe_preview(&next);
+        s.words_count = next.split_whitespace().count() as u32;
+        s.full_transcript = next;
     }
     write_history_atomic(&app, &sessions);
-    drop(_guard_h);
+    drop(_guard);
     let _ = app.emit("ivy://history-updated", ());
-    debug_log(&app, "touch-up: swapped in the corrected text");
-    Ok(true)
+    Ok(())
+}
+
+/// Where the Grammar and Formal model lives. The Store build can't write next to its exe.
+fn rewrite_dir(app: &tauri::AppHandle) -> std::path::PathBuf {
+    let base = if store::is_packaged() { app.path().app_local_data_dir().unwrap_or_default().join("models") } else { models_dir(app) };
+    base.join("ivy-rewrite")
+}
+
+fn rewrite_file(app: &tauri::AppHandle) -> std::path::PathBuf {
+    rewrite_dir(app).join(model::REWRITE_FILES[0].0)
+}
+
+/// The pointer is on the slider: load the model now, so the pick answers sooner.
+#[tauri::command(async)]
+fn warm_rewriter(app: tauri::AppHandle) {
+    if model::REWRITE.is_ready() {
+        let _working = Working::new();
+        if let Err(e) = rewrite::warm(&rewrite_file(&app), !should_use_gpu(&app)) {
+            debug_log(&app, &format!("slider: {e}"));
+        }
+    }
+}
+
+#[tauri::command]
+fn rewrite_model_status() -> model::Status {
+    model::REWRITE.status()
+}
+
+/// Settings and the overlay's "Download": the only way this model is ever fetched.
+#[tauri::command]
+fn download_rewrite_model(app: tauri::AppHandle) {
+    model::REWRITE.ensure(&app, rewrite_dir(&app), |_, _| {});
+}
+
+/// Frees both models: a game needs the memory, or the user switched between graphics card and processor.
+fn unload_models() {
+    lite::unload_engine();
+    rewrite::unload();
 }
 
 /// Copies a session's saved recording out to the user's own Downloads
@@ -3066,14 +2711,6 @@ fn extract_audio(app: tauri::AppHandle, id: String) -> Result<String, String> {
     let safe_ts: String = session.timestamp.chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect();
-    // Linux: the file carries the recording's date ("2026-10-11 07-55"); the display label made every file
-    // "Today__7_55_AM", for good (a tester's PC, 2026-10-11).
-    #[cfg(target_os = "linux")]
-    let safe_ts = {
-        use chrono::{Local, TimeZone};
-        Local.timestamp_millis_opt(session.created_at).single()
-            .map_or(safe_ts, |dt| dt.format("%Y-%m-%d %H-%M").to_string())
-    };
     let dest = downloads.join(format!("Ivy Recording - {safe_ts} ({}).wav", session.id));
     // Read + write, not fs::copy: the Store build's recordings are EFS-encrypted, and CopyFile carrying that over
     // to Downloads failed with "could not be encrypted" (os error 6000, Store test 2026-10-18).
@@ -3104,38 +2741,14 @@ fn repaste_transcript(text: String) -> Result<bool, String> {
     Ok(paste_text(sanitized, None))
 }
 
-#[tauri::command]
-fn get_active_context(app: tauri::AppHandle) -> ActiveContext {
-    let settings = load_settings(&app);
-    let tone = tone_for_label(&settings, &foreground_tone_label(), &foreground_exe_name());
-    ActiveContext {
-        active_app: foreground_app_label(),
-        tone_preset: tone,
-    }
-}
-
 /// Puts a transcript on the clipboard just long enough to paste it, marked so Windows keeps it out of
 /// clipboard history (Win+V), cloud clipboard sync and clipboard monitors: no copy outlives Ivy's history.
-/// On macOS it's marked concealed (nspasteboard.org), which clipboard managers such as Maccy and Raycast skip.
-/// On Linux it also goes on the selection (`linux::set_clipboard`).
 fn set_clipboard_private(text: &str) -> Result<(), arboard::Error> {
-    #[cfg(windows)]
-    {
-        use arboard::SetExtWindows;
-        let mut clipboard = arboard::Clipboard::new()?;
-        clipboard.set().exclude_from_history().exclude_from_cloud().exclude_from_monitoring().text(text.to_string())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use arboard::SetExtApple;
-        let mut clipboard = arboard::Clipboard::new()?;
-        clipboard.set().exclude_from_history().text(text.to_string())
-    }
-    #[cfg(target_os = "linux")]
-    linux::set_clipboard(text)
+    use arboard::SetExtWindows;
+    let mut clipboard = arboard::Clipboard::new()?;
+    clipboard.set().exclude_from_history().exclude_from_cloud().exclude_from_monitoring().text(text.to_string())
 }
 
-#[cfg(windows)]
 fn send_ctrl_key(vk: u16) -> bool {
     #[derive(Clone, Copy)]
     #[allow(non_snake_case)]
@@ -3230,22 +2843,27 @@ fn send_ctrl_key(vk: u16) -> bool {
     sent == inputs.len() as u32
 }
 
-/// macOS: Cmd, not Ctrl, is the paste and undo modifier.
-#[cfg(target_os = "macos")]
-fn send_ctrl_key(vk: u16) -> bool {
-    macos::press_cmd(if vk == 0x5A { macos::KEY_Z } else { macos::KEY_V })
-}
-
-/// Linux: paste is Shift+Insert (terminals take it too), undo Ctrl+Z (`linux::press_paste`).
-#[cfg(target_os = "linux")]
-fn send_ctrl_key(vk: u16) -> bool {
-    if vk == 0x5A { linux::press_undo() } else { linux::press_paste() }
-}
-
 /// Waits for physical modifier keys to be released after a global shortcut press,
 /// and synthesizes explicit key-ups for all modifiers so Windows' keyboard state
 /// is clean before injecting synthetic Ctrl keystrokes.
-#[cfg(windows)]
+fn send_backspaces(n: usize) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn keybd_event(bVk: u8, bScan: u8, dwFlags: u32, dwExtraInfo: usize);
+    }
+    for i in 0..n {
+        unsafe {
+            keybd_event(0x08, 0x0E, 0, 0); // VK_BACK
+            keybd_event(0x08, 0x0E, 2, 0);
+        }
+        if i % 32 == 31 {
+            std::thread::sleep(std::time::Duration::from_millis(8)); // a terminal reads its input in small gulps
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    true
+}
+
 fn release_held_modifiers() {
     #[link(name = "user32")]
     extern "system" {
@@ -3290,23 +2908,10 @@ fn release_held_modifiers() {
     }
 }
 
-/// macOS: waits for the user to let go of Option and the other modifiers; the Cmd+V events themselves carry
-/// only Command (`macos::press_cmd`), so nothing needs a synthetic key-up.
-#[cfg(target_os = "macos")]
-fn release_held_modifiers() {
-    macos::wait_modifiers_released(std::time::Duration::from_millis(350));
-}
-
-#[cfg(target_os = "linux")]
-fn release_held_modifiers() {
-    linux::release_modifiers(std::time::Duration::from_millis(350));
-}
-
 // RegisterHotKey swallows our hotkey's Space/V/B, so the focused app sees Alt
 // pressed and released alone — which opens its menu (Win11 Notepad/Office show
 // KeyTips) and eats the Ctrl+V that follows. Tapping an unassigned VK while
 // Alt/Win is held prevents that (same trick as AutoHotkey's #MenuMaskKey).
-#[cfg(windows)]
 fn suppress_alt_menu() {
     #[link(name = "user32")]
     extern "system" {
@@ -3325,16 +2930,11 @@ fn suppress_alt_menu() {
     }
 }
 
-#[cfg(not(windows))]
-fn suppress_alt_menu() {}
-
 /// Windows: global-hotkey notices a release by checking the key only every 50 ms. An instant double tap (second
 /// press within ~30 ms of letting go, Alt still held) then looked like one long tap, and the recording was dropped
 /// (Yash, 2026-11-02; reproduced 3 in 15). Ivy checks the key itself every 5 ms instead.
-#[cfg(windows)]
 static SHORTCUT_DOWN: AtomicBool = AtomicBool::new(false);
 
-#[cfg(windows)]
 fn key_down(vk: i32) -> bool {
     #[link(name = "user32")]
     extern "system" {
@@ -3348,17 +2948,13 @@ fn key_down(vk: i32) -> bool {
 /// so the second tap was lost and the recording dropped (Yash, 2026-11-02; reproduced 5 in 5). Here the main key and
 /// every modifier down, in any order, is the next press. Only inside the window: outside it, Space then Alt (in a
 /// game, say) must not start a dictation. Holds the running watch's number, 0 when none.
-#[cfg(windows)]
 static SECOND_TAP_WATCH: AtomicU64 = AtomicU64::new(0);
-#[cfg(windows)]
 static WATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 /// When the key watch took a press: that press's own hotkey message, if Windows sends one late, is not a new press.
-#[cfg(windows)]
 static WATCHED_PRESS_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Runs from a press of the dictation key (`vk` + `mods`, pressed at `down_at`) until its release, then, after a
 /// quick tap, through the double-press window.
-#[cfg(windows)]
 fn watch_shortcut_release(app: &tauri::AppHandle, vk: i32, mods: Modifiers, down_at: Instant) {
     let all_down = move || {
         key_down(vk)
@@ -3400,7 +2996,6 @@ fn watch_shortcut_release(app: &tauri::AppHandle, vk: i32, mods: Modifiers, down
 }
 
 /// Virtual-key code of a dictation hotkey's main key (every key `parse_hotkey` can produce).
-#[cfg(windows)]
 fn shortcut_vk(code: Code) -> Option<i32> {
     let name = format!("{code:?}");
     Some(match name.as_str() {
@@ -3437,7 +3032,6 @@ fn paste_text(text: String, target: Option<isize>) -> bool {
         return false;
     }
     let target = target.unwrap_or_else(|| *LAST_EXTERNAL_HWND.lock().unwrap_or_else(|e| e.into_inner()));
-    #[cfg(windows)]
     unsafe {
         // Only paste if the app that had focus when the hotkey went down
         // still has it — otherwise leave the text on the clipboard rather
@@ -3471,50 +3065,16 @@ fn paste_text(text: String, target: Option<isize>) -> bool {
             return false;
         }
     }
-    // macOS, same rules: the app from hotkey-down must still be in front (polled 300 ms, like above) and have a
-    // text box. Capsule clicks bring it back first (`touch_up_transcript`, `retry_transcription`). Without
-    // Accessibility permission macOS would silently drop the Cmd+V, so it isn't sent at all.
-    #[cfg(target_os = "macos")]
-    if !macos::is_trusted() || !macos::bring_to_front(target as i32, std::time::Duration::from_millis(300), false) || !has_text_focus(target) {
-        *MANUAL_PASTE_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
-        return false;
-    }
-    // Linux, the same rules for an X11 window: the one from hotkey-down must still be in front (polled 300 ms), and
-    // the desktop's icon window takes no paste. An app on Wayland (WAYLAND_APP) can't be checked: the paste goes
-    // ahead unless an X11 window (Ivy's own, say) came to the front since, and it needs ivy-keys working.
-    #[cfg(target_os = "linux")]
-    {
-        let regained = || {
-            (0..11).any(|i| {
-                if i > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(30));
-                }
-                linux::foreground() == target
-            })
-        };
-        let can_paste = target != 0
-            && !is_explorer_shell(target)
-            && !linux::is_own(target)
-            && (target != linux::WAYLAND_APP || linux::keyboard_ready())
-            && regained();
-        if !can_paste {
-            *MANUAL_PASTE_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
-            return false;
-        }
-    }
     // Read before overwriting — this is the one and only chance to know
     // what the clipboard held before Ivy clobbered it, needed to restore it
     // afterwards.
     let previous_clipboard = SavedClipboard::capture();
-    #[cfg(target_os = "linux")]
-    let selection = linux::save_selection();
     let expected_text = text.clone();
     // A target app can still swallow a Ctrl+V that SendInput reports as sent,
     // so Alt+V must always be able to re-paste the latest transcript.
     *MANUAL_PASTE_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.clone());
     let _ = set_clipboard_private(&text);
     std::thread::sleep(std::time::Duration::from_millis(60));
-    #[cfg(windows)]
     unsafe {
         // Re-check right before sending keys — the sleep above is enough
         // time for focus to have moved again since the check above. Put the
@@ -3525,38 +3085,12 @@ fn paste_text(text: String, target: Option<isize>) -> bool {
             return false;
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        // A quick dictation can finish while Option (from Option + Space) is still held.
-        release_held_modifiers();
-        if macos::frontmost_pid() as isize != target {
-            previous_clipboard.restore();
-            return false;
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        release_held_modifiers();
-        if linux::foreground() != target {
-            previous_clipboard.restore();
-            selection.restore_if(&expected_text);
-            return false;
-        }
-    }
     let ok = send_ctrl_key(0x56);
-    // Linux: a paste key that couldn't be sent (ivy-keys gone) leaves the user's clipboard as it was.
-    // ponytail: Windows and macOS keep the transcript on the clipboard in this rare case; give them this too.
-    #[cfg(target_os = "linux")]
-    if !ok {
-        previous_clipboard.restore();
-        selection.restore_if(&expected_text);
-        return false;
-    }
     if ok {
         // A real keystroke paste just happened into `target` — record it for
-        // Touch Up. Never set for the clipboard-only fallback above (early
+        // the slider. Never set for the clipboard-only fallback above (early
         // return): no real text-field edit happened there.
-        *LAST_PASTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastPaste { target_hwnd: target });
+        *LAST_PASTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
 
         // Real bug caught live: this path (the normal automatic paste, run
         // on every single successful dictation) set the real clipboard to
@@ -3570,8 +3104,6 @@ fn paste_text(text: String, target: Option<isize>) -> bool {
         // another app copied something new in the meantime, leave it alone.
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(800));
-            #[cfg(target_os = "linux")]
-            selection.restore_if(&expected_text);
             if let Ok(mut clipboard) = arboard::Clipboard::new() {
                 if let Ok(curr) = clipboard.get_text() {
                     if curr == expected_text {
@@ -3621,20 +3153,8 @@ fn show_main_window(app: tauri::AppHandle) {
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
-    // Linux: GNOME keeps a window that asks for the focus itself behind the app in front, so ask the way a taskbar
-    // does, once the window is mapped (a few tries; the window manager answers asynchronously).
-    #[cfg(target_os = "linux")]
-    std::thread::spawn(|| {
-        for _ in 0..8 {
-            std::thread::sleep(std::time::Duration::from_millis(120));
-            if linux::bring_own_window_to_front() {
-                break;
-            }
-        }
-    });
 }
 
-#[cfg(windows)]
 fn make_window_non_activating(window: &tauri::WebviewWindow) {
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_NOACTIVATE: isize = 0x0800_0000;
@@ -3658,38 +3178,6 @@ fn make_window_non_activating(window: &tauri::WebviewWindow) {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn make_window_non_activating(window: &tauri::WebviewWindow) {
-    match window.ns_window() {
-        // Called from `setup`, which runs on the main thread AppKit needs.
-        Ok(ns_window) => unsafe { macos::capsule_setup(ns_window) },
-        Err(e) => log::error!("Capsule: couldn't reach the window ({e})"),
-    }
-}
-
-/// Linux: the capsule as an override-redirect X11 window, the kind tooltips and menus are, which no window manager
-/// focuses, decorates or lists. GTK's accept-focus off (`focusable(false)`) isn't enough: WSLg's window manager still
-/// gave the capsule the focus when it appeared, and the paste then had no app to go to. Done on the main thread
-/// once the event loop runs (GTK's thread), long before the capsule is first shown.
-#[cfg(target_os = "linux")]
-fn make_window_non_activating(window: &tauri::WebviewWindow) {
-    let capsule = window.clone();
-    let _ = window.run_on_main_thread(move || {
-        use gtk::prelude::{GtkWindowExt, WidgetExt};
-        let Ok(w) = capsule.gtk_window() else { return };
-        // The see-through visual must be set before the window exists on the X server (realize).
-        if let Some(visual) = GtkWindowExt::screen(&w).and_then(|s| s.rgba_visual()) {
-            w.set_visual(Some(&visual));
-        }
-        w.realize();
-        match w.window() {
-            Some(gdk_window) => gdk_window.set_override_redirect(true),
-            None => log::error!("Capsule: no X11 window to make override-redirect"),
-        }
-    });
-}
-
-#[cfg(windows)]
 fn get_cursor_monitor(app: &tauri::AppHandle) -> Option<tauri::Monitor> {
     #[repr(C)]
     struct POINT {
@@ -3721,36 +3209,22 @@ fn get_cursor_monitor(app: &tauri::AppHandle) -> Option<tauri::Monitor> {
     app.primary_monitor().ok().flatten()
 }
 
-#[cfg(not(windows))]
-fn get_cursor_monitor(app: &tauri::AppHandle) -> Option<tauri::Monitor> {
-    app.cursor_position()
-        .ok()
-        .and_then(|p| app.monitor_from_point(p.x, p.y).ok().flatten())
-        .or_else(|| app.primary_monitor().ok().flatten())
-}
-
 fn position_capsule_window(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("capsule") {
         let width = 440.0;
-        let top_margin = 8.0;
         let mut x = 0.0;
-        let mut y = top_margin;
+        let mut y = 0.0; // the overlay's picture has its own room above the pill
 
         if let Some(monitor) = get_cursor_monitor(app) {
             let scale = monitor.scale_factor();
-            #[cfg(windows)]
             let (mon_pos, mon_size) = (monitor.position(), monitor.size());
-            // macOS: the work area starts below the menu bar (and a MacBook's camera notch), where the capsule
-            // must sit to be seen. Linux: below GNOME's top bar or a panel at the top.
-            #[cfg(not(windows))]
-            let (mon_pos, mon_size) = (&monitor.work_area().position, &monitor.work_area().size);
 
             let mx = mon_pos.x as f64 / scale;
             let my = mon_pos.y as f64 / scale;
             let mw = mon_size.width as f64 / scale;
 
             x = mx + (mw - width) / 2.0;
-            y = my + top_margin;
+            y = my;
         }
 
         let _ = w.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
@@ -3773,14 +3247,6 @@ fn spawn_capsule_window(app: &tauri::AppHandle) {
     .resizable(false)
     .focused(false)
     .visible(false);
-    // macOS: never the key window (typing stays in the app in front), and a click on a button reaches it even
-    // while another app is active.
-    #[cfg(target_os = "macos")]
-    let builder = builder.focusable(false).accept_first_mouse(true);
-    // Linux: never takes focus (a click on Touch Up or X leaves the app in front where it was), and on every
-    // workspace, so it shows on the one in use.
-    #[cfg(target_os = "linux")]
-    let builder = builder.focusable(false).visible_on_all_workspaces(true);
     let built = builder.build();
 
     match built {
@@ -3802,7 +3268,6 @@ fn bridge_capsule_show(app: &tauri::AppHandle, visible: bool) {
             .unwrap_or(false);
     let visible = visible && !wizard_in_front;
     if let Some(window) = app.get_webview_window("capsule") {
-        #[cfg(windows)]
         {
             if let Ok(hwnd) = window.hwnd() {
                 unsafe {
@@ -3819,17 +3284,6 @@ fn bridge_capsule_show(app: &tauri::AppHandle, visible: bool) {
                 return;
             }
         }
-        // macOS: shown without becoming the key window or activating Ivy, on the main thread AppKit requires.
-        #[cfg(target_os = "macos")]
-        {
-            let capsule = window.clone();
-            let _ = window.run_on_main_thread(move || {
-                if let Ok(ns_window) = capsule.ns_window() {
-                    unsafe { macos::capsule_show(ns_window, visible) };
-                }
-            });
-        }
-        #[cfg(not(target_os = "macos"))]
         if visible {
             let _ = window.show();
         } else {
@@ -3846,47 +3300,15 @@ fn set_wizard_active(app: tauri::AppHandle, active: bool) {
     }
 }
 
-/// Linux: set once the page's launch intro is over (`intro_done`), for the start-up pre-warm to wait for.
-#[cfg(target_os = "linux")]
-static INTRO_OVER: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
-
-#[cfg(target_os = "linux")]
-fn wait_for_intro(limit: std::time::Duration) {
-    let (over, changed) = &INTRO_OVER;
-    let guard = over.lock().unwrap_or_else(|e| e.into_inner());
-    let _ = changed.wait_timeout_while(guard, limit, |over| !*over);
-}
-
-/// The page's launch intro is over (Linux waits for it before loading the model; elsewhere nothing waits).
-#[tauri::command]
-fn intro_done() {
-    #[cfg(target_os = "linux")]
-    {
-        let (over, changed) = &INTRO_OVER;
-        *over.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        changed.notify_all();
-    }
-}
-
-/// What the Tone screen shows for each program in its lists. Linux: the app menu's names for window classes
-/// ("Gnome-terminal" reads "Terminal"); elsewhere the names as they are.
-#[tauri::command]
-fn app_names(classes: Vec<String>) -> Vec<String> {
-    #[cfg(target_os = "linux")]
-    return classes.iter().map(|c| linux::display_name(c)).collect();
-    #[cfg(not(target_os = "linux"))]
-    classes
-}
-
 #[tauri::command]
 fn model_status() -> model::Status {
-    model::status()
+    model::SPEECH.status()
 }
 
 #[tauri::command]
 fn retry_model_download(app: tauri::AppHandle) {
     let dir = models_dir(&app).join("ivy-lite");
-    model::ensure(&app, dir, model_ready);
+    model::SPEECH.ensure(&app, dir, model_ready);
 }
 
 /// The speech model is usable: pre-load it. Right after the first-start download (setup wizard not done yet),
@@ -3901,62 +3323,33 @@ fn model_ready(app: &tauri::AppHandle, just_downloaded: bool) {
 
 #[tauri::command]
 fn hide_capsule_window(app: tauri::AppHandle) {
+    // Asked for just before the key went down again: the new recording keeps its overlay.
+    if PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return;
+    }
     bridge_capsule_show(&app, false);
 }
 
 /// Loads the model in the background, with a practice pass, so the next dictation starts at once
 /// (Yash: "the first reply takes a lot of time"). At startup and when a full-screen app goes away.
 fn prewarm(app: &tauri::AppHandle) {
-    if !model::is_ready() {
-        return; // model::ensure pre-warms once the download is done
+    if !model::SPEECH.is_ready() {
+        return; // model.rs `ensure` pre-warms once the download is done
     }
     let app = app.clone();
     std::thread::spawn(move || {
         let models = models_dir(&app);
         let prefer_gpu = should_use_gpu(&app);
-        // macOS and Linux: the first GPU load of this run is the check (`gpu_check`), marked on disk until it's done.
-        // ponytail: a GPU load that skips the pre-warm (charger plugged in mid-run) isn't checked; check it there too
-        // if a Linux GPU ever passes at start and fails later.
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let checking = prefer_gpu && !GPU_CHECKED.swap(true, Ordering::SeqCst);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let marker = gpu_marker(&app, GPU_CHECK[0]).filter(|_| checking);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if let Some(m) = &marker {
-            let _ = fs::write(m, build_id());
-        }
         let t_warm = std::time::Instant::now();
         match lite::engine(&models, !prefer_gpu) {
             Ok(eng) => {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if checking {
-                    let result = gpu_check(&eng);
-                    if let Some(m) = &marker {
-                        let _ = fs::remove_file(m);
-                    }
-                    match result {
-                        Ok(()) => debug_log(&app, &format!("{} check passed: dictating on {}", GPU_CHECK[2], GPU_CHECK[3])),
-                        Err(why) => {
-                            GPU_BROKEN.store(true, Ordering::SeqCst);
-                            debug_log(&app, &format!("{} check failed ({why}): dictating on the CPU until Ivy restarts", GPU_CHECK[2]));
-                            drop(eng);
-                            lite::unload_engine();
-                            prewarm(&app);
-                            return;
-                        }
-                    }
-                }
-                let backend = if eng.is_cpu_mode { "CPU" } else { GPU_BACKEND };
+                let backend = if eng.is_cpu_mode { "CPU" } else { "GPU (Vulkan)" };
                 if let Err(e) = live::warm_up(&eng) {
                     debug_log(&app, &format!("practice pass failed: {e}"));
                 }
                 debug_log(&app, &format!("lite engine pre-warmed via {backend} in {}ms (incl. a practice pass)", t_warm.elapsed().as_millis()));
             }
             Err(e) => {
-                #[cfg(any(target_os = "macos", target_os = "linux"))]
-                if let Some(m) = &marker {
-                    let _ = fs::remove_file(m);
-                }
                 debug_log(&app, &format!("lite engine pre-warm failed: {e}"));
             }
         }
@@ -3968,8 +3361,8 @@ static GPU_EVICT_NOTE_PENDING: AtomicBool = AtomicBool::new(false);
 
 fn handle_hotkey_down(app: &tauri::AppHandle) {
     // No model yet (first start, still downloading): say so instead of recording audio nobody can transcribe.
-    if !model::is_ready() {
-        let s = model::status();
+    if !model::SPEECH.is_ready() {
+        let s = model::SPEECH.status();
         let notice = match s.state {
             "failed" => "Speech model didn't download · open Ivy to retry".to_string(),
             "downloading" | "retrying" if s.total > 0 => {
@@ -4030,6 +3423,7 @@ fn handle_hotkey_down(app: &tauri::AppHandle) {
         STARTING_DICTATION.store(false, Ordering::SeqCst);
         return;
     }
+    TONE_PICK.fetch_add(1, Ordering::SeqCst); // a rewrite of the last dictation stops here
     let id = next_dictation_id();
     ACTIVE_ID.store(id, Ordering::SeqCst);
     let fg = capture_foreground_hwnd();
@@ -4039,13 +3433,8 @@ fn handle_hotkey_down(app: &tauri::AppHandle) {
     if target_hwnd != 0 {
         *LAST_EXTERNAL_HWND.lock().unwrap_or_else(|e| e.into_inner()) = target_hwnd;
     }
-    let ctx = get_active_context(app.clone());
+    let active_app = foreground_app_label();
     let settings = load_settings(app);
-    // Linux: always the desktop's default input (its Sound settings). The device list there is ALSA's plumbing
-    // ("null" records silence), so a pick saved from it is ignored (a tester's PC, 2026-10-10).
-    #[cfg(target_os = "linux")]
-    let mic = "";
-    #[cfg(not(target_os = "linux"))]
     let mic = settings.selected_mic.as_str();
     match audio::Recorder::start(mic) {
         Ok(recorder) => {
@@ -4053,8 +3442,7 @@ fn handle_hotkey_down(app: &tauri::AppHandle) {
             *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingDictation {
                 id,
                 recorder,
-                active_app: ctx.active_app.clone(),
-                tone_preset: ctx.tone_preset.clone(),
+                active_app: active_app.clone(),
                 target_hwnd,
                 for_wizard,
             });
@@ -4077,10 +3465,10 @@ fn handle_hotkey_down(app: &tauri::AppHandle) {
                     dictation_id: id,
                     success: false,
                     reason: if blocked { "mic_blocked" } else { "mic_error" }.to_string(),
-                    active_app: ctx.active_app.clone(),
+                    active_app: active_app.clone(),
                     session_id: String::new(),
                     pasted: false,
-                    touch_up: false,
+                    rewritable: false,
                     text: String::new(),
                 },
             );
@@ -4109,7 +3497,7 @@ fn handle_hotkey_down(app: &tauri::AppHandle) {
     }
     position_capsule_window(app);
     bridge_capsule_show(app, true);
-    let _ = app.emit("ivy://hotkey-down", HotkeyDown { context: ctx, for_wizard, dictation_id: id });
+    let _ = app.emit("ivy://hotkey-down", HotkeyDown { active_app, dictation_id: id });
 
     // Real input level from the one stream Ivy already has open, so UI
     // meters never need to open the mic a second time (a concurrent WebView2
@@ -4164,7 +3552,6 @@ fn handle_hotkey_up(app: &tauri::AppHandle) {
             app_handle,
             samples,
             pending.active_app,
-            pending.tone_preset,
             dictation_id,
             target_hwnd,
             for_wizard,
@@ -4303,7 +3690,7 @@ fn pause_ivy(app: tauri::AppHandle, minutes: u32) -> Result<u64, String> {
             cancel_dictation_internal(&app, "Ivy paused — recording dropped");
         }
         set_dictation_key_active(&app, false);
-        lite::unload_engine();
+        unload_models();
     }
     debug_log(&app, &format!("paused for {minutes} min"));
     let generation = PAUSE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
@@ -4470,7 +3857,6 @@ fn route_dictation_release(app: &tauri::AppHandle, at: Instant) {
     }
 }
 
-
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ManualPastePayload {
@@ -4491,52 +3877,12 @@ fn paste_manual_clipboard(app: &tauri::AppHandle) {
         return;
     };
 
-    #[cfg(windows)]
     let target = unsafe { GetForegroundWindow().0 as isize };
-    #[cfg(not(windows))]
-    let target = capture_foreground_hwnd();
 
     let (capsule_hwnd, main_hwnd) = own_window_ids(app);
 
-    // macOS: also refused without Accessibility permission (macOS would drop the Cmd+V) and in Finder outside a
-    // text box, the same no-text-box case as Windows' Explorer below.
-    #[cfg(target_os = "macos")]
-    if target == 0 || target == capsule_hwnd || target == main_hwnd || !macos::is_trusted() || !has_text_focus(target) {
-        debug_log(app, &format!("manual-paste: no text box or no Accessibility permission (app {target})"));
-        position_capsule_window(app);
-        bridge_capsule_show(app, true);
-        let _ = app.emit(
-            "ivy://manual-paste",
-            ManualPastePayload {
-                pasted: false,
-                active_app: foreground_app_label(),
-            },
-        );
-        if !macos::is_trusted() {
-            let _ = app.emit("ivy://notice", ACCESSIBILITY_NOTICE);
-        }
-        return;
-    }
-
-    #[cfg(windows)]
     if target == 0 || target == capsule_hwnd || target == main_hwnd || is_explorer_shell(target) {
         debug_log(app, &format!("manual-paste: invalid or shell target window ({target})"));
-        position_capsule_window(app);
-        bridge_capsule_show(app, true);
-        let _ = app.emit(
-            "ivy://manual-paste",
-            ManualPastePayload {
-                pasted: false,
-                active_app: foreground_app_label(),
-            },
-        );
-        return;
-    }
-    // Linux: Alt + V is only registered on X11 (`can_claim_keys`), so the target is an X11 window, checked the same
-    // way as on Windows.
-    #[cfg(target_os = "linux")]
-    if target <= 0 || target == capsule_hwnd || target == main_hwnd || is_explorer_shell(target) {
-        debug_log(app, &format!("manual-paste: invalid or desktop target window ({target})"));
         position_capsule_window(app);
         bridge_capsule_show(app, true);
         let _ = app.emit(
@@ -4554,8 +3900,6 @@ fn paste_manual_clipboard(app: &tauri::AppHandle) {
     // Read before overwriting — this is the one and only chance to know
     // what the clipboard held before Ivy temporarily swaps it out.
     let previous_clipboard = SavedClipboard::capture();
-    #[cfg(target_os = "linux")]
-    let selection = linux::save_selection();
     if arboard::Clipboard::new().is_ok() {
         if set_clipboard_private(&text).is_err() {
             debug_log(app, "manual-paste: couldn't access the clipboard");
@@ -4592,7 +3936,6 @@ fn paste_manual_clipboard(app: &tauri::AppHandle) {
 
     std::thread::sleep(std::time::Duration::from_millis(60));
 
-    #[cfg(windows)]
     unsafe {
         // Re-check right before sending keys that focus didn't move away
         if GetForegroundWindow().0 as isize != target {
@@ -4609,41 +3952,11 @@ fn paste_manual_clipboard(app: &tauri::AppHandle) {
             return;
         }
     }
-    #[cfg(target_os = "macos")]
-    if macos::frontmost_pid() as isize != target {
-        debug_log(app, "manual-paste: the app in front changed before the keystroke");
-        position_capsule_window(app);
-        bridge_capsule_show(app, true);
-        let _ = app.emit(
-            "ivy://manual-paste",
-            ManualPastePayload {
-                pasted: false,
-                active_app,
-            },
-        );
-        return;
-    }
-    #[cfg(target_os = "linux")]
-    if linux::foreground() != target {
-        debug_log(app, "manual-paste: the window in front changed before the keystroke");
-        previous_clipboard.restore();
-        selection.restore_if(&text);
-        position_capsule_window(app);
-        bridge_capsule_show(app, true);
-        let _ = app.emit(
-            "ivy://manual-paste",
-            ManualPastePayload {
-                pasted: false,
-                active_app,
-            },
-        );
-        return;
-    }
 
     let sent = send_ctrl_key(0x56); // VK_V
 
     if sent {
-        *LAST_PASTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(LastPaste { target_hwnd: target });
+        *LAST_PASTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
 
         // Restore the user's real clipboard on a background thread after a generous margin,
         // but ONLY if the clipboard still contains Ivy's transcript. If the user or another
@@ -4652,8 +3965,6 @@ fn paste_manual_clipboard(app: &tauri::AppHandle) {
         let expected_text = text;
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(800));
-            #[cfg(target_os = "linux")]
-            selection.restore_if(&expected_text);
             if let Ok(mut clipboard) = arboard::Clipboard::new() {
                 if let Ok(curr) = clipboard.get_text() {
                     if curr == expected_text {
@@ -4667,12 +3978,6 @@ fn paste_manual_clipboard(app: &tauri::AppHandle) {
             debug_log(&app_handle, "manual-paste: clipboard was modified or unavailable, skipped restore");
         });
     } else {
-        // Linux: no key went out, so the user's clipboard goes straight back (see `paste_text`).
-        #[cfg(target_os = "linux")]
-        {
-            previous_clipboard.restore();
-            selection.restore_if(&text);
-        }
     }
 
     debug_log(app, &format!("manual-paste: sent Ctrl+V to target {target} ({sent})"));
@@ -4700,6 +4005,10 @@ fn cancel_dictation_internal(app: &tauri::AppHandle, reason: &str) {
     if id != 0 {
         mark_cancelled(id);
     }
+    // Hands-free ends with its recording. Left armed after the X button, the next press only "stopped" it and nothing was
+    // recorded (live test, 2026-12-24).
+    TOGGLE_RECORDING.store(false, Ordering::SeqCst);
+    ARMING_PRESS.lock().unwrap_or_else(|e| e.into_inner()).take();
     // A plain `let` statement, not `if let` — Rust 2021 extends a
     // temporary created in an `if let` scrutinee (the `MutexGuard` from
     // `.lock()`) to the end of the whole block, so `if let Some(pending) =
@@ -4710,7 +4019,8 @@ fn cancel_dictation_internal(app: &tauri::AppHandle, reason: &str) {
     if let Some(pending) = pending {
         let _ = pending.recorder.stop();
     }
-    bridge_capsule_show(app, false);
+    // The overlay fades out and hides itself (CapsuleWindow.tsx). Hidden here, it would keep its last picture and show
+    // it for a moment the next time; hidden by the pipeline, it took a newer recording's overlay away.
     let _ = app.emit("ivy://dictation-cancelled", ());
     debug_log(app, reason);
 }
@@ -4718,114 +4028,12 @@ fn cancel_dictation_internal(app: &tauri::AppHandle, reason: &str) {
 #[tauri::command]
 fn cancel_dictation(app: tauri::AppHandle) {
     cancel_dictation_internal(&app, "dictation cancelled by user — discarded audio and state");
-    // macOS: the click on the capsule's X made Ivy the active app; give the front back to the app the user was
-    // typing in, unless Ivy's own window is open.
-    #[cfg(target_os = "macos")]
-    {
-        let main_visible = app.get_webview_window("main").and_then(|w| w.is_visible().ok()).unwrap_or(false);
-        let target = *LAST_EXTERNAL_HWND.lock().unwrap_or_else(|e| e.into_inner()) as i32;
-        if !main_visible && target > 0 && macos::frontmost_pid() == macos::own_pid() {
-            macos::activate(target);
-        }
-    }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Permissions {
-    /// macOS Accessibility, which pasting into other apps needs.
-    accessibility: bool,
-    /// "granted", "denied", or "ask" (macOS hasn't asked yet).
-    microphone: &'static str,
-}
-
-/// The permissions macOS asks the user for, for Settings and the setup wizard. Windows has none: always granted.
-#[tauri::command]
-fn get_permissions() -> Permissions {
-    #[cfg(target_os = "macos")]
-    let permissions = Permissions { accessibility: macos::is_trusted(), microphone: macos::mic_permission() };
-    #[cfg(not(target_os = "macos"))]
-    let permissions = Permissions { accessibility: true, microphone: "granted" };
-    permissions
-}
-
-/// macOS: asks for a permission. "accessibility": macOS's own prompt (which adds Ivy to the list) and the list in
-/// System Settings, where the user switches Ivy on. "microphone": a moment of recording brings up macOS's prompt
-/// the first time; after "Don't Allow" only System Settings can change it, so that opens instead.
-#[tauri::command]
-async fn request_permission(kind: String) {
-    #[cfg(target_os = "macos")]
-    match kind.as_str() {
-        "accessibility" => {
-            macos::prompt_trust();
-            macos::open_privacy_settings("Privacy_Accessibility");
-        }
-        "microphone" if macos::mic_permission() == "ask" => {
-            if let Ok(recorder) = audio::Recorder::start("") {
-                std::thread::sleep(std::time::Duration::from_millis(300));
-                audio::zeroize_samples(&mut recorder.stop());
-            }
-        }
-        "microphone" => macos::open_privacy_settings("Privacy_Microphone"),
-        _ => {}
-    }
-    // Linux "keyboard": the Linux package's own fix for ivy-keys, run as root through the system's password prompt
-    // (pkexec), then the helper starts again.
-    #[cfg(target_os = "linux")]
-    if kind == "keyboard" {
-        let _ = tauri::async_runtime::spawn_blocking(linux::repair_helper).await;
-    }
-    #[cfg(windows)]
-    let _ = kind;
-}
-
-/// Linux: what this desktop lets Ivy do, for Settings, the setup wizard and the capsule (src/utils/platform.ts).
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Desktop {
-    /// A Wayland desktop (Ubuntu's and Fedora's default): Ivy sees only X11 apps there, and can't claim Alt + Space
-    /// or Alt + V.
-    wayland: bool,
-    /// Ivy's keyboard helper on Wayland (`linux::Helper`): "ready", "starting", "missing", "denied", "no-keyboard",
-    /// "no-paste". Always "ready" elsewhere.
-    keyboard: &'static str,
-}
-
-#[tauri::command]
-fn get_desktop() -> Desktop {
-    #[cfg(target_os = "linux")]
-    if linux::is_wayland() {
-        use linux::Helper;
-        let keyboard = match linux::helper() {
-            Helper::Ready { paste: true } => "ready",
-            Helper::Ready { paste: false } => "no-paste",
-            Helper::Off => "starting",
-            Helper::Missing => "missing",
-            Helper::Denied => "denied",
-            Helper::NoKeyboard => "no-keyboard",
-        };
-        return Desktop { wayland: true, keyboard };
-    }
-    Desktop { wayland: false, keyboard: "ready" }
 }
 
 /// Why the dictation shortcut isn't working (see `HOTKEY_PROBLEM`), or nothing.
 #[tauri::command]
 fn get_hotkey_problem() -> Option<String> {
     HOTKEY_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-/// macOS: the apps running now ("Notes.app"); Linux: the apps with a window Ivy can see ("Slack"). For the Tone
-/// screen's "Add app". Windows picks an .exe instead.
-#[tauri::command]
-fn list_running_apps() -> Vec<String> {
-    #[cfg(target_os = "macos")]
-    let apps = macos::running_apps();
-    #[cfg(target_os = "linux")]
-    let apps = linux::open_apps();
-    #[cfg(windows)]
-    let apps = Vec::new();
-    apps
 }
 
 #[tauri::command]
@@ -4858,16 +4066,7 @@ fn get_hardware_status(app: tauri::AppHandle) -> HardwareStatusDto {
     let is_evicted = gpu_monitor::is_vram_evicted();
     let on_battery = gpu_monitor::is_on_battery();
 
-    #[cfg(target_os = "macos")]
-    let mac_engine = Some(if GPU_BROKEN.load(Ordering::SeqCst) { "cpu" } else { "gpu" });
-    // Linux: no GPU llama.cpp can use, or one that failed the start-up check, means the CPU (Settings says which).
-    #[cfg(target_os = "linux")]
-    let mac_engine = (linux::gpu().is_none() || GPU_BROKEN.load(Ordering::SeqCst)).then_some("cpu");
-    #[cfg(windows)]
-    let mac_engine: Option<&str> = None;
-    let active_engine = if let Some(engine) = mac_engine {
-        engine.to_string()
-    } else if on_battery {
+    let active_engine = if on_battery {
         "cpu".to_string()
     } else if is_evicted {
         "evicted".to_string()
@@ -4899,7 +4098,7 @@ fn get_hardware_status(app: tauri::AppHandle) -> HardwareStatusDto {
 /// silently kept the old (stale) process alive instead.
 #[tauri::command]
 fn apply_hardware_mode() {
-    lite::unload_engine();
+    unload_models();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -4946,7 +4145,6 @@ pub fn run() {
                         }
                         return;
                     }
-                    #[cfg(windows)]
                     if let Some(vk) = shortcut_vk(shortcut.key) {
                         // The key watch owns the press after a quick tap; a late message for a press it took (key
                         // already up again) is not a new one.
@@ -4982,7 +4180,6 @@ pub fn run() {
             get_history,
             delete_history_entry,
             repaste_transcript,
-            get_active_context,
             list_audio_input_devices,
             minimize_main,
             toggle_maximize_main,
@@ -4991,7 +4188,10 @@ pub fn run() {
             hide_capsule_window,
             set_wizard_active,
             retry_transcription,
-                touch_up_transcript,
+            set_text_tone,
+            warm_rewriter,
+            rewrite_model_status,
+            download_rewrite_model,
             clear_all_history,
             get_user_stats,
             extract_audio,
@@ -5004,18 +4204,12 @@ pub fn run() {
             apply_hardware_mode,
             cancel_dictation,
             model_status,
-            intro_done,
-            app_names,
             retry_model_download,
             update::check_for_update,
             update::install_update,
             store::is_store_app,
             store::open_store_page,
             store::open_support_page,
-            get_permissions,
-            request_permission,
-            get_desktop,
-            list_running_apps,
             get_hotkey_problem,
         ])
         .setup(move |app| {
@@ -5040,22 +4234,6 @@ pub fn run() {
             // hidden per tauri.conf.json's `visible: false`, reachable only
             // via the tray icon or the hotkey.
             migrate_roaming_data(&app.handle());
-            #[cfg(target_os = "macos")]
-            {
-                macos::disable_app_nap();
-                remember_gpu_crash(&app.handle());
-            }
-            #[cfg(target_os = "linux")]
-            {
-                linux::keep_clipboard();
-                remember_gpu_crash(&app.handle());
-                let log_app = app.handle().clone();
-                linux::start_helper(move |line| debug_log(&log_app, line));
-                // Finding the GPU starts Vulkan (a few hundred ms the first time): done here, off the window's thread.
-                std::thread::spawn(|| {
-                    let _ = linux::gpu();
-                });
-            }
             let first_launch = !settings_path(&app.handle()).exists();
             // Real Windows Run-key launch, not a manual one — see the
             // `--autostart` arg registered with the plugin above.
@@ -5063,15 +4241,12 @@ pub fn run() {
                 quiet_restart || std::env::args().any(|a| a == "--autostart") || store::launched_by_startup_task();
             let mut startup_settings = load_settings(&app.handle());
             // Anything else saved by an older version (e.g. a bare "Space" that would eat the spacebar) goes back
-            // to the default, and the fixed held-back paste key is restored. On a Wayland desktop Alt + Space can't
-            // be had, so Ctrl + Shift takes over (a later X11 login keeps it; it works there too).
-            let claimable = can_claim_keys() || startup_settings.hotkey == modifier_hotkey::SPEC;
+            // to the default, and the fixed held-back paste key is restored.
             if !DICTATION_KEYS.contains(&startup_settings.hotkey.as_str())
                 || startup_settings.manual_paste_hotkey != "Alt + V"
-                || !claimable
             {
-                if !DICTATION_KEYS.contains(&startup_settings.hotkey.as_str()) || !claimable {
-                    startup_settings.hotkey = if claimable { DEFAULT_HOTKEY } else { modifier_hotkey::SPEC }.to_string();
+                if !DICTATION_KEYS.contains(&startup_settings.hotkey.as_str()) {
+                    startup_settings.hotkey = DEFAULT_HOTKEY.to_string();
                 }
                 startup_settings.manual_paste_hotkey = "Alt + V".to_string();
                 let _ = write_settings_atomic(&app.handle(), &startup_settings);
@@ -5097,10 +4272,7 @@ pub fn run() {
             // incoming press against.
             let startup_manual_paste_hotkey = parse_hotkey(&startup_settings.manual_paste_hotkey)
                 .unwrap_or_else(|| Shortcut::new(Some(Modifiers::ALT), Code::KeyV));
-            // Wayland: no Alt + V (Settings says so); registering it would only work while an X11 window is in front.
-            if !can_claim_keys() {
-                debug_log(&app.handle(), "Wayland desktop: dictation key Ctrl + Shift, no Alt + V");
-            } else if let Err(e) = app.global_shortcut().register(startup_manual_paste_hotkey) {
+            if let Err(e) = app.global_shortcut().register(startup_manual_paste_hotkey) {
                 log::error!("Ivy: {} (manual paste) didn't register ({e}) — something else on this PC already has it.", startup_settings.manual_paste_hotkey);
             } else {
                 *MANUAL_PASTE_SHORTCUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(startup_manual_paste_hotkey);
@@ -5147,32 +4319,12 @@ pub fn run() {
                 let settings_item = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
                 let separator = PredefinedMenuItem::separator(app)?;
                 let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-                #[cfg(not(target_os = "linux"))]
                 let tray_menu = Menu::with_items(app, &[&dictate_item, &pause_item, &settings_item, &separator, &quit_item])?;
-                // Linux: a click on the icon only opens this menu (AppIndicator), so the window gets its own item;
-                // "Settings" was the only way back to it (a tester's PC, 2026-10-11).
-                #[cfg(target_os = "linux")]
-                let open_item = MenuItem::with_id(app, "open", "Open Ivy", true, None::<&str>)?;
-                #[cfg(target_os = "linux")]
-                let tray_menu =
-                    Menu::with_items(app, &[&open_item, &dictate_item, &pause_item, &settings_item, &separator, &quit_item])?;
                 app.manage(PauseMenuItem(pause_item.clone()));
 
-                // `TrayIconBuilder::build` returns a real `TrayIcon` handle
-                // whose `Drop` impl removes the icon from the tray — ending
-                // this in a bare `;` statement (the original bug: it built,
-                // then was destroyed at the end of that same statement, so
-                // nothing was ever actually visible) instead of keeping it
-                // alive for the app's lifetime via managed state.
-                // macOS: the logo as a black silhouette that the menu bar tints for light and dark mode, like every
-                // menu bar icon there.
-                #[cfg(target_os = "macos")]
-                let tray_image = tauri::include_image!("icons/tray-mac.png");
-                #[cfg(not(target_os = "macos"))]
                 let tray_image = app.default_window_icon().cloned().ok_or("no default window icon")?;
                 let tray_icon = TrayIconBuilder::new()
                     .icon(tray_image)
-                    .icon_as_template(cfg!(target_os = "macos"))
                     .menu(&tray_menu)
                     .show_menu_on_left_click(true)
                     .tooltip("Ivy — offline dictation")
@@ -5214,7 +4366,6 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let monitor_app = app_handle.clone();
             let notice_app = app_handle.clone();
-            #[cfg(windows)]
             watch_graphics_driver(app_handle.clone());
             gpu_monitor::start_gpu_monitor(
                 move || {
@@ -5227,7 +4378,7 @@ pub fn run() {
                     match event {
                         gpu_monitor::Event::Sleep if !busy => {
                             // Full screen (Yash, 2026-10-06): fully unloaded, Alt+Space goes to the game, no overlay.
-                            lite::unload_engine();
+                            unload_models();
                             set_dictation_key_active(&notice_app, false);
                             debug_log(&notice_app, "full-screen app in front: asleep (model unloaded, hotkey off)");
                         }
@@ -5239,7 +4390,7 @@ pub fn run() {
                             }
                         }
                         gpu_monitor::Event::GpuBusy(load, threshold) if !busy => {
-                            lite::unload_engine();
+                            unload_models();
                             // Silent (Yash, 2026-11-02): an overlay popping up mid-game froze the game, twice. The note
                             // shows on the next Alt+Space instead (handle_hotkey_down).
                             GPU_EVICT_NOTE_PENDING.store(true, Ordering::SeqCst);
@@ -5262,25 +4413,19 @@ pub fn run() {
             // intro (about 3.5 s): loading the model onto the GPU during it froze the animation for up to 440 ms.
             // The file check runs here, before the window loads, so the window never shows a download by guess.
             let model_dir = models_dir(&app.handle()).join("ivy-lite");
-            model::check(&model_dir);
+            model::SPEECH.check(&model_dir);
+            model::REWRITE.check(&rewrite_dir(&app.handle()));
             let warm_app = app.handle().clone();
             std::thread::spawn(move || {
-                if model::is_ready() {
-                    // Linux: the window takes longer to come up there and paints its pages before the intro, so
-                    // 4 s still landed in the intro (frozen for 133-267 ms, a tester's PC, 2026-10-10); the page
-                    // says when the intro is over (`intro_done`), 15 s at most.
-                    #[cfg(target_os = "linux")]
-                    wait_for_intro(std::time::Duration::from_secs(15));
-                    #[cfg(not(target_os = "linux"))]
+                if model::SPEECH.is_ready() {
                     std::thread::sleep(std::time::Duration::from_secs(4));
                 }
-                model::ensure(&warm_app, model_dir, model_ready);
+                model::SPEECH.ensure(&warm_app, model_dir, model_ready);
             });
 
             if let Some(window) = app.get_webview_window("main") {
                 // Windows rounds the window itself, so the app's box fills it edge to edge: the page's own
                 // rounded corners left black triangles at the corners (Yash, 2026-10-06).
-                #[cfg(windows)]
                 if let Ok(hwnd) = window.hwnd() {
                     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
                     unsafe {
@@ -5308,7 +4453,6 @@ pub fn run() {
                     let _ = window.set_focus();
                     // Store build: Windows asks about the microphone now, while Ivy's window is in front,
                     // instead of on the first dictation (where the prompt vanished with the hotkey).
-                    #[cfg(windows)]
                     store::request_microphone();
                 }
             }
@@ -5317,26 +4461,6 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| {
-            // macOS: clicking Ivy in the Dock (or opening it again from Finder) while its window is closed brings
-            // the window back, as every Mac app does.
-            #[cfg(target_os = "macos")]
-            match event {
-                tauri::RunEvent::Reopen { .. } => show_main_window(app.clone()),
-                // Quitting while the GPU check runs isn't a crash inside it (`remember_gpu_crash`).
-                tauri::RunEvent::Exit => {
-                    if let Some(m) = gpu_marker(app, GPU_CHECK[0]) {
-                        let _ = fs::remove_file(m);
-                    }
-                }
-                _ => {}
-            }
-            #[cfg(target_os = "linux")]
-            if let tauri::RunEvent::Exit = event {
-                if let Some(m) = gpu_marker(app, GPU_CHECK[0]) {
-                    let _ = fs::remove_file(m);
-                }
-            }
-            #[cfg(windows)]
             let _ = (app, event);
         });
 }
@@ -5345,7 +4469,6 @@ pub fn run() {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn restarts_after_a_driver_update_or_gpu_failure() {
         let s = std::time::Duration::from_secs;
@@ -5358,7 +4481,6 @@ mod tests {
         assert!(restart_reason("1", "1", s(9999), true, s(600)).is_some());
     }
 
-    #[cfg(windows)]
     #[test]
     fn every_parsable_hotkey_has_a_virtual_key() {
         let vk = |spec: &str| shortcut_vk(parse_hotkey(spec).unwrap().key);
@@ -5406,20 +4528,12 @@ mod tests {
     fn test_validate_settings_valid() {
         let mut settings = SettingsConfig::default();
         settings.hotkey = "Alt + Space".to_string();
-        settings.active_tone_preset = "Standard".to_string();
         settings.hardware_mode = "gpu".to_string();
         assert!(validate_settings(&settings).is_ok());
         settings.hotkey = "Ctrl + Shift".to_string();
         assert!(validate_settings(&settings).is_ok());
         // only the two offered keys (a bare "Space" saved by an old picker would eat the spacebar)
         settings.hotkey = "Space".to_string();
-        assert!(validate_settings(&settings).is_err());
-    }
-
-    #[test]
-    fn test_validate_settings_invalid_tone() {
-        let mut settings = SettingsConfig::default();
-        settings.active_tone_preset = "SuperAggressive".to_string();
         assert!(validate_settings(&settings).is_err());
     }
 
@@ -5437,39 +4551,6 @@ mod tests {
         assert!(check_rate_limit(&ts, 50).is_ok());
         // Immediate second check should fail because interval is 50ms
         assert!(check_rate_limit(&ts, 50).is_err());
-    }
-
-    #[test]
-    fn added_apps_keep_their_tone_and_every_other_app_gets_the_clicked_one() {
-        let mut settings = SettingsConfig::default();
-        settings.preset_apps.clear();
-        settings.preset_apps.insert("Professional".to_string(), vec!["brave.exe".to_string()]);
-        settings.preset_apps.insert("Casual".to_string(), vec!["WhatsApp.exe".to_string(), "Gmail".to_string()]);
-        settings.active_tone_preset = "Standard".to_string();
-        // .exe entries match the program, whatever the window title says
-        assert_eq!(tone_for_label(&settings, "New Tab - Brave", "brave.exe"), "Professional");
-        assert_eq!(tone_for_label(&settings, "Anything at all", "Brave.EXE"), "Professional");
-        assert_eq!(tone_for_label(&settings, "WhatsApp", "WhatsApp.exe"), "Casual");
-        // a title that merely mentions "brave" isn't brave.exe
-        assert_eq!(tone_for_label(&settings, "brave new world.txt - Notepad", "notepad.exe"), "Standard");
-        // older name entries still match the title (Windows and macOS; Linux never had them)
-        #[cfg(not(target_os = "linux"))]
-        assert_eq!(tone_for_label(&settings, "Inbox - Gmail - Google Chrome", "chrome.exe"), "Casual");
-        // clicking a mode changes every app that isn't on a list, at once
-        settings.active_tone_preset = "Professional".to_string();
-        assert_eq!(tone_for_label(&settings, "Untitled - Notepad", "notepad.exe"), "Professional");
-        assert_eq!(tone_for_label(&settings, "WhatsApp", "WhatsApp.exe"), "Casual");
-        // macOS app bundles match the program the same way
-        settings.preset_apps.insert("Casual".to_string(), vec!["Messages.app".to_string()]);
-        assert_eq!(tone_for_label(&settings, "Messages", "Messages.app"), "Casual");
-        assert_eq!(tone_for_label(&settings, "Messages.app tips - Safari", "Safari.app"), "Professional");
-        // Linux: an entry is a window class, matched exactly; a window title that mentions it doesn't count
-        #[cfg(target_os = "linux")]
-        {
-            settings.preset_apps.insert("Casual".to_string(), vec!["Slack".to_string()]);
-            assert_eq!(tone_for_label(&settings, "general - Acme - Slack", "Slack"), "Casual");
-            assert_eq!(tone_for_label(&settings, "slack-notes.txt - Mousepad", "Mousepad"), "Professional");
-        }
     }
 
     #[test]

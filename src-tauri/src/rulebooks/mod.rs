@@ -8,8 +8,8 @@
 //! 1. **Whole words only.** A rule matches whole tokens, never letters inside a word.
 //! 2. **Never trade a spoken word for a different word.** The only allowed changes are: removing
 //!    explicit spoken commands -> symbols (books 3 and 5), number words
-//!    -> digits and big round amounts -> "18 lakhs" (book 4), casing (book 6), the tone's word swaps
-//!    (book 7: Standard and Professional only, from fixed lists), and missing apostrophes (book 8).
+//!    -> digits and big round amounts -> "18 lakhs" (book 4), casing (book 6), slang written out
+//!    (book 7, from a fixed list), and missing apostrophes (book 8).
 //! 3. **When in doubt, leave it as spoken.** A missed format is cheap; a changed word is a hallucination.
 //! 4. **Idempotent.** Running a book twice gives the same text as running it once.
 //! 5. **Fixed order** (see `deterministic` and `after_model`). A book only sees what earlier books produced.
@@ -25,7 +25,7 @@
 //! 4. `numbers`      - numbers as digits; big round amounts as lakhs/crores/millions; money, percent, time, dates, units.
 //! 5. `tech`         - links, emails, file names, code casing, operators, shortcuts, ports.
 //! 6. `names`        - brands, acronyms, days, months, holidays, languages, time zones, sentence caps.
-//! 7. `tone`         - Casual keeps the speaker's wording; Standard expands slang; Professional is formal.
+//! 7. `wording`      - slang written out, "like" and "you know" between commas dropped.
 //! 8. `typography`   - spacing, punctuation hygiene, apostrophes, a dangling final "and".
 //!
 //! Standalone test (no app build needed): `rustc --edition 2021 --test src/rulebooks/mod.rs -o rb.exe && ./rb.exe`
@@ -35,43 +35,18 @@ pub mod hallucinations;
 pub mod names;
 pub mod numbers;
 pub mod tech;
-pub mod tone;
 pub mod typography;
-
-/// Speaking style chosen per app (IVY.md section 8).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tone {
-    Casual,
-    Standard,
-    Professional,
-}
-
-impl Tone {
-    pub fn from_label(s: &str) -> Tone {
-        if s.eq_ignore_ascii_case("casual") {
-            Tone::Casual
-        } else if s.eq_ignore_ascii_case("professional") {
-            Tone::Professional
-        } else {
-            Tone::Standard
-        }
-    }
-}
+pub mod wording;
 
 /// Formatting after the lite model. The model already removed fillers and applied the speaker's
-/// self-corrections from the audio, so book 2 does not run; the tone (book 7) and formatting do.
-pub fn after_model(cleaned: &str, tone: Tone) -> String {
+/// self-corrections from the audio, so book 2 does not run; the wording (book 7) and formatting do.
+pub fn after_model(cleaned: &str) -> String {
     let mut t = commands::apply(cleaned);
-    t = tone::apply(&t, tone);
+    t = wording::apply(&t);
     t = numbers::apply(&t);
     t = tech::apply(&t);
     t = names::apply(&t);
-    t = typography::apply(&t);
-    // Casual is texting style: last, so no later book adds a full stop back
-    if tone == Tone::Casual {
-        t = tone::casual_endings(&t);
-    }
-    t
+    typography::apply(&t)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -122,7 +97,7 @@ mod tests {
     fn whole_pipeline_on_realistic_dictation() {
         let raw = "so book a table for two at seven thirty pm at the thai place period new line \
                    also email john dot doe at gmail dot com the pdf";
-        let out = after_model(raw, Tone::Standard);
+        let out = after_model(raw);
         assert_eq!(out, "So book a table for 2 at 7:30 PM at the Thai place.\nAlso email john.doe@gmail.com the PDF");
     }
 
@@ -139,10 +114,10 @@ mod tests {
             "I know that that is true.",
         ];
         for s in keep {
-            assert_eq!(after_model(s, Tone::Standard), s, "rulebooks changed a spoken word in {s:?}");
+            assert_eq!(after_model(s), s, "rulebooks changed a spoken word in {s:?}");
         }
         // numbers become digits (Yash's rule), but "times" is not turned into a multiplication sign
-        assert_eq!(after_model("Take it two times a day.", Tone::Standard), "Take it 2 times a day.");
+        assert_eq!(after_model("Take it two times a day."), "Take it 2 times a day.");
     }
 
     #[test]
@@ -153,10 +128,8 @@ mod tests {
             "she said open quote hello close quote and twenty percent of five hundred rupees",
         ];
         for s in samples {
-            for t in [Tone::Casual, Tone::Standard, Tone::Professional] {
-                let once = after_model(s, t);
-                assert_eq!(after_model(&once, t), once, "after_model not idempotent for {s:?}");
-            }
+            let once = after_model(s);
+            assert_eq!(after_model(&once), once, "after_model not idempotent for {s:?}");
         }
     }
 }

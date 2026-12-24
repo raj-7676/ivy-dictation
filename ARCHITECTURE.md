@@ -20,8 +20,8 @@ graph TD
         CORE["lib.rs: hotkeys, pipeline, history, settings, paste"]
         AUDIO["audio.rs: microphone (cpal), resampling, quiet-mic boost"]
         LITE["lite.rs: speech model via llama.cpp (Vulkan GPU or CPU)"]
-        RULEBOOKS["rulebooks/: deterministic formatting and tone"]
-        SPELL["spellcheck.rs: Touch Up"]
+        RULEBOOKS["rulebooks/: deterministic formatting"]
+        REWRITE["rewrite.rs: Grammar and Formal, second model"]
         GPU["gpu_monitor.rs: GPU load, full-screen detection, power"]
         HOTKEY["modifier_hotkey.rs: Ctrl + Shift hotkey"]
     end
@@ -33,7 +33,7 @@ graph TD
     CORE --> AUDIO
     CORE --> LITE
     CORE --> RULEBOOKS
-    CORE --> SPELL
+    CORE --> REWRITE
     CORE --> GPU
     CORE --> HOTKEY
 ```
@@ -44,12 +44,14 @@ graph TD
 2. On release, the silence gate (`rulebooks/hallucinations.rs`, stage A) drops recordings with no voice.
 3. `lite.rs` runs Ivy's speech model (Qwen3-ASR-1.7B fine-tuned for dictation, GGUF, through llama.cpp's
    mtmd audio support). It hears the speech and writes clean text, with self-corrections applied, in one pass.
-4. The rulebooks format that text: spoken commands, numbers, tech terms, names, the active tone, typography.
+4. The rulebooks format that text: spoken commands, numbers, tech terms, names, wording, typography.
 5. The personal dictionary fixes spellings of names and jargon. Then Snippets replace trigger phrases with
    their saved text.
 6. `lib.rs` pastes through the clipboard, but only if the window you dictated into still has focus. The
    clipboard is marked so Windows leaves it out of clipboard history, and your previous clipboard is restored.
-7. The audio buffer is overwritten with zeros. The recording and transcript are saved in History and
+7. The slider (Original, Grammar, Formal) stays up for a few seconds. A pick runs the text Ivy typed through a second
+   model (`rewrite.rs`), checks that nothing was added or lost, takes the paste back and pastes the new version.
+8. The audio buffer is overwritten with zeros. The recording and transcript are saved in History and
    deleted after 24 hours.
 
 ## Files
@@ -63,14 +65,15 @@ graph TD
 | `src/lite.rs` | Loads the speech model and transcribes. Picks GPU (Vulkan) or CPU. |
 | `src/audio.rs` | Microphone capture, resampling to 16 kHz, quiet-microphone boost. |
 | `src/rulebooks/` | The formatting books (see [RULEBOOKS.md](RULEBOOKS.md)). |
-| `src/spellcheck.rs` | Touch Up: fixes misspelled words only, never rewrites. |
+| `src/rewrite.rs` | Grammar and Formal: loads the rewrite model on demand, writes, checks the answer, unloads after 5 idle minutes. |
+| `src/model.rs` | Downloads both models, checks their SHA-256, resumes after a break. |
 | `src/gpu_monitor.rs` | Watches GPU load and full-screen apps, so Ivy steps aside for games; battery detection. |
 | `src/modifier_hotkey.rs` | The Ctrl + Shift hotkey, which Windows can't register as a normal hotkey. |
 | `tauri.conf.json` | Windows, Content Security Policy (local content only), installer settings. |
 | `capabilities/default.json` | Which Tauri permissions the interface gets (window basics only). |
 | `installer/hooks.nsh` | Installer steps: copy the model from next to the setup file, ask before deleting data on uninstall. |
 | `vendor/llama-cpp-sys-2/` | Vendored llama.cpp bindings with one patch (search for "IVY PATCH"). |
-| `data/en-80k.txt` | Word list for Touch Up (MIT). |
+| `data/en-80k.txt` | Word list that tells English from other languages before Formal (MIT). |
 | `tests/fixtures/` | Synthesized test audio (no real voices). |
 
 ### Interface (`src/`)
@@ -80,9 +83,9 @@ graph TD
 | `App.tsx` | Main window: views, window controls, settings. |
 | `CapsuleWindow.tsx`, `components/FloatingCapsule.tsx` | The dictation bar. |
 | `components/HomeView.tsx` | Stats and activity. |
-| `components/HistoryView.tsx` | Recent dictations: copy, retry, Touch Up, download the recording, delete. |
+| `components/HistoryView.tsx` | Recent dictations: copy, retry, download the recording, delete. |
 | `components/DictionaryView.tsx` | Personal dictionary and Snippets. |
-| `components/ToneView.tsx` | Tones and per-app tones. |
+| `components/HoneyControls.tsx`, `honey.ts` | The honey look: one WebGL shader, and every control made with it. |
 | `components/SettingsView.tsx` | Hotkey, microphone, GPU/CPU, startup. |
 | `components/FirstRunView.tsx` | First-run setup wizard with a microphone test. |
 
@@ -103,18 +106,19 @@ allow-list (letters, digits, `-`, `_`) and confirm any file path stays inside Iv
 |---|---|
 | `get_settings`, `save_settings` | Read and save settings (validated before saving). |
 | `get_history`, `delete_history_entry`, `clear_all_history` | History. |
-| `retry_transcription`, `touch_up_transcript`, `extract_audio` | Act on one History entry. |
+| `retry_transcription`, `extract_audio` | Act on one History entry. |
 | `repaste_transcript` | Paste a History entry again (rate-limited, length-capped). |
 | `get_user_stats` | Word counts and streaks (numbers only). |
 | `start_manual_dictation`, `stop_manual_dictation`, `cancel_dictation` | Dictation from the interface. |
 | `pause_ivy`, `resume_ivy`, `get_pause` | Pause Ivy. |
-| `get_active_context` | The app you're dictating into (for per-app tones). |
+| `set_text_tone`, `warm_rewriter` | The slider: swap the pasted text for another version; load the model early. |
+| `rewrite_model_status`, `download_rewrite_model` | The optional Grammar and Formal model. |
 | `list_audio_input_devices` | Microphones. |
 | `get_hardware_status`, `apply_hardware_mode` | GPU/CPU status and switching. |
 | `minimize_main`, `toggle_maximize_main`, `close_main`, `show_main_window`, `hide_capsule_window`, `set_wizard_active` | Windows. |
 
 ## Security and privacy
 
-See [SECURITY.md](SECURITY.md) for the full model. In short: no network calls, a strict local-only Content
+See [SECURITY.md](SECURITY.md) for the full model. In short: no network calls except the model downloads and **Check for updates**, a strict local-only Content
 Security Policy, audio wiped from memory after each dictation, History deleted after 24 hours, and pastes
 only into the window you dictated into.

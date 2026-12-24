@@ -1,6 +1,8 @@
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import CapsuleWindow from './CapsuleWindow.tsx';
+import '@fontsource/gabarito/latin-500.css';
+import '@fontsource/gabarito/latin-600.css';
 import './index.css';
 
 // Dedicated entry point for the capsule window — never shares index.html
