@@ -18,6 +18,9 @@
 //! N7 Phone country codes: "plus 91 98765 43210" -> "+91 98765 43210".
 //! N8 Big round amounts get the scale word: "18,00,000" -> "18 lakhs", "₹1,15,000" -> "₹1.15 lakhs",
 //!    "2,50,00,000" -> "2.5 crores", "$2,000,000" -> "$2 million" ("1,15,437" and "68,990" stay).
+//!    Above 10,000 a round number never shows its zeros (Yash, 2026-11-05): "two hundred seventy million" and
+//!    "270000000" -> "270 million", "fifty thousand" -> "50k", "ten point one thousand" -> "10.1k";
+//!    up to 10,000 stays digits ("five thousand" -> 5000).
 
 use super::{core_lower, per_line, split3};
 
@@ -92,6 +95,28 @@ pub fn apply(text: &str) -> String {
 
 // ---------------------------------------------------------------- N8 big round amounts
 
+/// A round number above 10,000 with its scale instead of zeros: 270000000 -> "270 million", 1500000000 ->
+/// "1.5 billion", 50000 -> "50k", 10100 -> "10.1k". None = keep the digits (10,000 or less, or not round:
+/// billion/million allow 2 decimals, k allows 1, so 12345 and 12340 stay).
+fn scaled(v: u64) -> Option<String> {
+    if v <= 10_000 {
+        return None;
+    }
+    let (unit, word, keep) = if v >= 1_000_000_000 {
+        (1_000_000_000u64, " billion", 100u64)
+    } else if v >= 1_000_000 {
+        (1_000_000, " million", 100)
+    } else {
+        (1_000, "k", 10)
+    };
+    if v % (unit / keep) != 0 {
+        return None;
+    }
+    let x = format!("{:.2}", v as f64 / unit as f64);
+    let x = x.trim_end_matches('0').trim_end_matches('.');
+    Some(format!("{x}{word}"))
+}
+
 /// Big round amounts read better with the scale word than with five or six zeros (Yash, 2026-10-06):
 /// Indian grouping or ₹ -> lakhs/crores ("18,00,000" -> "18 lakhs", "₹1,15,000" -> "₹1.15 lakhs",
 /// "2,50,00,000" -> "2.5 crores"); Western grouping or $ € £ -> million/billion ("$2,000,000" -> "$2 million").
@@ -111,22 +136,26 @@ fn big_amounts(toks: Vec<String>) -> Vec<String> {
             let western_commas = groups.len() >= 3 && groups[1..].iter().all(|g| g.len() == 3);
             let indian = l.ends_with('₹') || (indian_commas && !l.ends_with(['$', '€', '£']));
             let western = !indian && (l.ends_with(['$', '€', '£']) || western_commas);
-            let scales: &[(u64, &str, &str)] = if indian {
-                &[(10_000_000, "crore", "crores"), (100_000, "lakh", "lakhs")]
-            } else if western {
-                &[(1_000_000_000, "billion", "billion"), (1_000_000, "million", "million")]
-            } else {
-                return tok.clone();
-            };
-            for &(unit, one, many) in scales {
-                if v >= unit && v % (unit / 100) == 0 {
-                    let x = format!("{:.2}", v as f64 / unit as f64);
-                    let x = x.trim_end_matches('0').trim_end_matches('.');
-                    let word = if x == "1" { one } else { many };
-                    return format!("{l}{x} {word}{r}");
+            if indian {
+                for (unit, one, many) in [(10_000_000u64, "crore", "crores"), (100_000, "lakh", "lakhs")] {
+                    if v >= unit && v % (unit / 100) == 0 {
+                        let x = format!("{:.2}", v as f64 / unit as f64);
+                        let x = x.trim_end_matches('0').trim_end_matches('.');
+                        let word = if x == "1" { one } else { many };
+                        return format!("{l}{x} {word}{r}");
+                    }
+                }
+                if v >= 100_000 {
+                    return tok.clone(); // "1,15,437" stays
                 }
             }
-            tok.clone()
+            // Western commas, a currency sign, or plain digits ("270000000"): phone numbers and IDs are never
+            // this round, so they stay ("9845012367", "456789").
+            let _ = western;
+            match scaled(v) {
+                Some(x) => format!("{l}{x}{r}"),
+                None => tok.clone(),
+            }
         })
         .collect()
 }
@@ -539,6 +568,16 @@ fn number_words(toks: Vec<String>) -> Vec<String> {
                     extra = k - (i + used);
                 }
             }
+            // "ten point one thousand", "two point five million": the scale after the decimal
+            if extra > 0 {
+                let k = i + used + extra;
+                if let (Some(sc), true) = (words.get(k).and_then(|w| scale(w)), split3(&flat[k - 1]).2.is_empty()) {
+                    text = format!("{text}{}", match sc { 1_000 => "k", 1_000_000 => " million", _ => " billion" });
+                    extra += 1;
+                }
+            } else if let Some(x) = scaled(value) {
+                text = x; // "two hundred seventy million" -> "270 million", "fifty thousand" -> "50k"
+            }
             // digits stay ungrouped (10000, not 10,000), like the training targets
             let lead = split3(&flat[i]).0;
             let trail = split3(&flat[i + used + extra - 1]).2;
@@ -771,11 +810,23 @@ mod tests {
             ("raised $2,000,000 today", "raised $2 million today"),
             ("a 2,000,000 user base", "a 2 million user base"),
             ("worth 1,500,000,000", "worth 1.5 billion"),
+            ("$150,000 deal", "$150k deal"),
+            // Yash, 2026-11-05: above 10,000 no long zeros
+            ("a two hundred seventy million parameter model", "a 270 million parameter model"),
+            ("a 270000000 parameter model", "a 270 million parameter model"),
+            ("It has 270,000,000 parameters.", "It has 270 million parameters."),
+            ("about 50,000 users", "about 50k users"),
+            ("about fifty thousand users", "about 50k users"),
+            ("ten point one thousand", "10.1k"),
+            ("two point five million downloads", "2.5 million downloads"),
+            ("five thousand people", "5000 people"),
+            ("ten thousand steps", "10000 steps"),
+            ("one billion", "1 billion"),
         ];
         for (input, want) in cases {
             assert_eq!(apply(input), want, "input {input:?}");
         }
-        for s in ["It costs 68,990.", "exactly 1,15,437 votes", "call 9845012367", "UTR 456789", "18 lakhs", "$150,000 deal"] {
+        for s in ["It costs 68,990.", "exactly 1,15,437 votes", "call 9845012367", "UTR 456789", "18 lakhs", "pay 10000 now", "12345 steps"] {
             assert_eq!(apply(s), s, "changed {s:?}");
         }
     }

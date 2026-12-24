@@ -17,6 +17,7 @@ mod spellcheck;
 mod store;
 mod update;
 pub mod lite;
+pub mod live;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "linux")]
@@ -105,6 +106,37 @@ struct PendingDictation {
     for_wizard: bool,
 }
 static PENDING: Mutex<Option<PendingDictation>> = Mutex::new(None);
+/// The dictation being read while the speaker talks (live.rs), by dictation id. CPU and GPU mode.
+static LIVE: Mutex<Option<(u64, live::LiveSession)>> = Mutex::new(None);
+
+/// Starts reading this dictation while it's recorded, on the CPU or GPU as `should_use_gpu` says.
+/// IVY_LIVE=0 turns it off.
+fn start_live(app: &tauri::AppHandle, id: u64, tap: audio::LiveTap) {
+    if std::env::var("IVY_LIVE").is_ok_and(|v| v == "0") {
+        return;
+    }
+    let cpu = !should_use_gpu(app);
+    let models = models_dir(app);
+    let dictionary = load_settings(app).personal_dictionary;
+    let app = app.clone();
+    std::thread::spawn(move || match lite::engine(&models, cpu) {
+        Ok(engine) => {
+            let session = live::LiveSession::start(engine, dictionary, Box::new(move || tap.snapshot()));
+            let old = LIVE.lock().unwrap_or_else(|e| e.into_inner()).replace((id, session));
+            drop(old);
+        }
+        Err(e) => debug_log(&app, &format!("live reading not started: {e}")),
+    });
+}
+
+/// This dictation's live session, if one is running for it (any other one is stopped).
+fn take_live(id: u64) -> Option<live::LiveSession> {
+    let slot = LIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match slot {
+        Some((sid, s)) if sid == id => Some(s),
+        _ => None,
+    }
+}
 // See `handle_hotkey_down` — guards the real TOCTOU window between "check
 // nothing's recording yet" and the mic actually finishing opening.
 static STARTING_DICTATION: AtomicBool = AtomicBool::new(false);
@@ -1660,6 +1692,10 @@ fn get_user_stats(app: tauri::AppHandle) -> UserStats {
 /// converges here. Returns whether a real paste happened (vs. clipboard-only
 /// fallback) so the caller can report the truth, not an assumed success.
 fn persist_and_paste(app: &tauri::AppHandle, session: DictationSession, target_hwnd: isize) -> bool {
+    // The paste goes first: saving History and stats can't add to what the user waits on (Yash, 2026-11-03).
+    let t = std::time::Instant::now();
+    let pasted = paste_text(session.full_transcript.clone(), Some(target_hwnd));
+    debug_log(app, &format!("paste: sent={pasted} in {}ms", t.elapsed().as_millis()));
     {
         let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut sessions = load_history(app);
@@ -1675,7 +1711,7 @@ fn persist_and_paste(app: &tauri::AppHandle, session: DictationSession, target_h
     }
     let _ = app.emit("ivy://history-updated", ());
     let _ = app.emit("ivy://stats-updated", ());
-    paste_text(session.full_transcript, Some(target_hwnd))
+    pasted
 }
 
 #[derive(Serialize, Clone)]
@@ -1717,9 +1753,9 @@ const ACCESSIBILITY_NOTICE: &str = "Allow Ivy in System Settings › Accessibili
 #[cfg(target_os = "linux")]
 const KEYBOARD_NOTICE: &str = "Ivy can't paste here yet · open Ivy to fix it";
 
-/// macOS and Linux: set when the model gave garbage on the GPU in the once-per-run check (`gpu_check`); Ivy then
-/// dictates on the CPU until it restarts.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// Set when a dictation failed on the GPU (`retry_on_cpu`) or, on macOS and Linux, when the model gave garbage there in
+/// the once-per-run check (`gpu_check`); Ivy then dictates on the CPU until it restarts. On Windows it restarts itself
+/// (`watch_graphics_driver`).
 static GPU_BROKEN: AtomicBool = AtomicBool::new(false);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 static GPU_CHECKED: AtomicBool = AtomicBool::new(false);
@@ -1786,10 +1822,13 @@ fn should_use_gpu(_app: &tauri::AppHandle) -> bool {
 fn should_use_gpu(app: &tauri::AppHandle) -> bool {
     let settings = load_settings(app);
 
-    // Linux: no GPU llama.cpp can use (no Vulkan driver, or only software Vulkan in a virtual machine), or one that
-    // failed `gpu_check`: the CPU it is, whatever the mode says (Settings shows why).
+    // Linux: no GPU llama.cpp can use (no Vulkan driver, or only software Vulkan in a virtual machine): the CPU it is,
+    // whatever the mode says (Settings shows why). The same for a GPU that failed.
     #[cfg(target_os = "linux")]
-    if linux::gpu().is_none() || GPU_BROKEN.load(Ordering::SeqCst) {
+    if linux::gpu().is_none() {
+        return false;
+    }
+    if GPU_BROKEN.load(Ordering::SeqCst) {
         return false;
     }
 
@@ -1815,6 +1854,143 @@ fn should_use_gpu(app: &tauri::AppHandle) -> bool {
     settings.hardware_mode == "gpu"
 }
 
+/// The GPU failed (its driver was just updated or reset, or the model didn't fit): the dictation is written on the CPU
+/// instead of lost, and so are the next ones until Ivy restarts.
+fn retry_on_cpu(app: &tauri::AppHandle, models: &std::path::Path, samples: &[f32], dictionary: &[String]) -> String {
+    GPU_BROKEN.store(true, Ordering::SeqCst);
+    let t = Instant::now();
+    let limit = std::time::Duration::from_secs(60 + samples.len() as u64 / 16_000 * 2);
+    match lite::engine(models, true).and_then(|e| e.transcribe(samples, dictionary, limit)) {
+        Ok(text) => {
+            debug_log(app, &format!("GPU failed: done on the CPU in {}ms, {} chars", t.elapsed().as_millis(), text.chars().count()));
+            text
+        }
+        Err(e) => {
+            debug_log(app, &format!("GPU failed, and the CPU too: {e}"));
+            String::new()
+        }
+    }
+}
+
+/// Dictations between key-up and paste, so `watch_graphics_driver` never restarts Ivy under one.
+static WORKING: AtomicU64 = AtomicU64::new(0);
+struct Working;
+impl Working {
+    fn new() -> Self {
+        WORKING.fetch_add(1, Ordering::SeqCst);
+        Working
+    }
+}
+impl Drop for Working {
+    fn drop(&mut self) {
+        WORKING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Command-line flag of the Ivy that `watch_graphics_driver` starts, with the old one's process id after it.
+#[cfg(windows)]
+const QUIET_RESTART: &str = "--quiet-restart=";
+
+/// Every display adapter's driver version, from Windows' device list.
+#[cfg(windows)]
+fn display_driver_versions() -> String {
+    use winreg::{enums::*, RegKey};
+    const DISPLAY: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    // IVY_TEST_DRIVER_KEY: a key under HKEY_CURRENT_USER to read instead, to try a "driver update" without one.
+    let key = match std::env::var("IVY_TEST_DRIVER_KEY") {
+        Ok(test) => RegKey::predef(HKEY_CURRENT_USER).open_subkey(test),
+        Err(_) => RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(DISPLAY),
+    };
+    let Ok(key) = key else { return String::new() };
+    let versions: Vec<String> = key
+        .enum_keys()
+        .flatten()
+        .filter_map(|name| key.open_subkey(name).ok()?.get_value("DriverVersion").ok())
+        .collect();
+    versions.join(" ")
+}
+
+/// When Ivy should restart itself: a minute after the graphics driver changed (its setup needs that long to settle),
+/// or once the GPU failed. Not within 10 minutes of starting for a failure, so a GPU that always fails can't make Ivy
+/// restart over and over.
+#[cfg(windows)]
+fn restart_reason(at_start: &str, now: &str, unchanged_for: std::time::Duration, gpu_failed: bool, up: std::time::Duration) -> Option<&'static str> {
+    if !now.is_empty() && !at_start.is_empty() && now != at_start && unchanged_for.as_secs() >= 60 {
+        Some("the graphics driver was updated")
+    } else if gpu_failed && up.as_secs() >= 600 {
+        Some("the GPU stopped working")
+    } else {
+        None
+    }
+}
+
+/// Restarts Ivy out of sight after a graphics driver update or a GPU failure, once nothing is going on. The GPU
+/// connection made by the old driver is dead (llama.cpp keeps it for the life of the process, so loading the model
+/// again doesn't help), and the update threw away the GPU programs; the new Ivy's practice pass builds them, instead of
+/// the user's next dictation. A dictation right after an update ended Ivy (crash of 2026-11-04) or took 5-9 s.
+#[cfg(windows)]
+fn watch_graphics_driver(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let at_start = display_driver_versions();
+        let (mut now, mut changed) = (at_start.clone(), started);
+        let mut quiet = 0;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let seen = display_driver_versions();
+            if seen != now {
+                (now, changed) = (seen, Instant::now());
+            }
+            let failed = GPU_BROKEN.load(Ordering::SeqCst);
+            let Some(why) = restart_reason(&at_start, &now, changed.elapsed(), failed, started.elapsed()) else { continue };
+            let window_open = app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(true));
+            let busy = window_open
+                || is_paused()
+                || !model::is_ready()
+                || PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                || WORKING.load(Ordering::SeqCst) > 0
+                || [&STARTING_DICTATION, &RETRYING, &TOUCHING_UP].iter().any(|f| f.load(Ordering::SeqCst));
+            quiet = if busy { 0 } else { quiet + 1 };
+            if quiet < 3 {
+                continue;
+            }
+            debug_log(&app, &format!("{why} ({at_start} -> {now}): restarting quietly"));
+            let new = std::env::current_exe()
+                .and_then(|exe| std::process::Command::new(exe).arg(format!("{QUIET_RESTART}{}", std::process::id())).spawn());
+            if let Err(e) = new {
+                debug_log(&app, &format!("could not restart: {e}"));
+                return;
+            }
+            app.exit(0);
+            // The new Ivy waits for this one to end; clean-up inside a dead driver may never return.
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            unsafe {
+                use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                let _ = TerminateProcess(GetCurrentProcess(), 0);
+            }
+        }
+    });
+}
+
+/// True in the Ivy started by `watch_graphics_driver`. Waits for the old one to be gone first: it still holds the
+/// dictation key and the single-instance lock.
+#[cfg(windows)]
+fn is_quiet_restart() -> bool {
+    use windows::Win32::System::Threading::{WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    let Some(pid) = std::env::args().find_map(|a| a.strip_prefix(QUIET_RESTART)?.parse::<u32>().ok()) else { return false };
+    unsafe {
+        if let Ok(old) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            WaitForSingleObject(old, 15_000);
+            let _ = CloseHandle(old);
+        }
+    }
+    true
+}
+#[cfg(not(windows))]
+fn is_quiet_restart() -> bool {
+    false
+}
+
 /// Turns samples into final text: the lite engine (Qwen3-ASR-1.7B, fine-tuned by the lab; it resolves
 /// self-corrections itself), then the rulebooks for the chosen tone, then the personal dictionary. Shared by the
 /// fresh-dictation pipeline and `retry_transcription` so there's one real implementation, not two that could drift.
@@ -1826,6 +2002,7 @@ fn transcribe_and_clean(
     models: &std::path::Path,
     samples: &[f32],
     tone_preset: &str,
+    live_session: Option<live::LiveSession>,
 ) -> Option<String> {
     let prefer_gpu = should_use_gpu(app);
     // Quiet microphones: peak-normalise so soft voices reach the model at a usable level (audio::normalize_audio).
@@ -1857,7 +2034,26 @@ fn transcribe_and_clean(
             } else {
                 std::time::Duration::from_secs(30 + audio_secs / 2)
             };
-            match engine.transcribe(stt_samples, &dictionary, timeout) {
+            // The mode can change mid-dictation (battery, GPU busy): a session on the other device is dropped.
+            let live_result = match live_session.filter(|s| s.is_cpu_mode() == is_cpu_mode) {
+                Some(session) => match session.finish(samples, timeout) {
+                    Ok((text, r)) => {
+                        debug_log(app, &format!(
+                            "live: {:.1}s audio, done {}ms after release (waited {} read {} write {}); windows reused {} read at end {} restarts {}; drafts {}; draft kept {}/{} in {} passes for {} tokens{}",
+                            samples.len() as f64 / 16_000.0, t_lite.elapsed().as_millis(), r.wait_ms, r.read_ms, r.write_ms,
+                            r.windows_reused, r.windows_at_end, r.restarts, r.drafts, r.accepted, r.proposed, r.passes, r.out_tokens,
+                            if r.note.is_empty() { String::new() } else { format!("; note: {}", r.note) }
+                        ));
+                        Some(Ok(text))
+                    }
+                    Err(e) => {
+                        debug_log(app, &format!("live finish failed ({e}) — normal path"));
+                        None
+                    }
+                },
+                None => None,
+            };
+            match live_result.unwrap_or_else(|| engine.transcribe(stt_samples, &dictionary, timeout)) {
                 Ok(text) => {
                     let backend = if engine.is_cpu_mode { "CPU" } else { GPU_BACKEND };
                     debug_log(app, &format!("lite ok via {backend} in {}ms, {} chars", t_lite.elapsed().as_millis(), text.chars().count()));
@@ -1866,14 +2062,20 @@ fn transcribe_and_clean(
                 Err(e) => {
                     debug_log(app, &format!("lite transcribe() failed in {}ms: {e}", t_lite.elapsed().as_millis()));
                     log::error!("Ivy: Lite transcription failed: {e}");
-                    String::new()
+                    if engine.is_cpu_mode {
+                        String::new()
+                    } else {
+                        // Never freed: cleaning up on a lost GPU could crash, and Ivy restarts soon anyway.
+                        std::mem::forget(engine.clone());
+                        retry_on_cpu(app, models, stt_samples, &dictionary)
+                    }
                 }
             }
         }
         Err(e) => {
             debug_log(app, &format!("lite engine load failed: {e}"));
             log::error!("Ivy: Lite engine unavailable: {e}");
-            String::new()
+            if is_cpu_mode { String::new() } else { retry_on_cpu(app, models, stt_samples, &dictionary) }
         }
     };
 
@@ -2404,6 +2606,8 @@ fn run_dictation_pipeline(
     target_hwnd: isize,
     for_wizard: bool,
 ) {
+    let _working = Working::new();
+    let live_session = take_live(dictation_id);
     if is_dictation_cancelled(dictation_id) {
         debug_log(&app, "pipeline aborted: dictation cancelled by user before processing");
         bridge_capsule_show(&app, false);
@@ -2462,7 +2666,7 @@ fn run_dictation_pipeline(
         return;
     }
 
-    let heard = transcribe_and_clean(&app, &models, &samples, &tone_preset);
+    let heard = transcribe_and_clean(&app, &models, &samples, &tone_preset, live_session);
 
     if is_dictation_cancelled(dictation_id) {
         debug_log(&app, "pipeline aborted: dictation cancelled by user after transcription — discarding recording and history");
@@ -2537,9 +2741,6 @@ fn run_dictation_pipeline(
         return;
     }
 
-    let audio_path = save_audio_wav(&app, &id, &samples);
-    // Cryptographic zeroization: overwrite raw voice samples in RAM
-    audio::zeroize_samples(&mut samples);
     let session = DictationSession {
         id: id.clone(),
         preview: char_safe_preview(&text),
@@ -2552,11 +2753,25 @@ fn run_dictation_pipeline(
         app_target: active_app.clone(),
         words_count: text.split_whitespace().count() as u32,
         audio_duration: duration_sec,
-        audio_path,
+        audio_path: String::new(),
         title: None,
     };
 
     let pasted = persist_and_paste(&app, session, target_hwnd);
+    // The recording is saved after the paste, then its path goes into the History entry.
+    let audio_path = save_audio_wav(&app, &id, &samples);
+    // Cryptographic zeroization: overwrite raw voice samples in RAM
+    audio::zeroize_samples(&mut samples);
+    if !audio_path.is_empty() {
+        let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sessions = load_history(&app);
+        if let Some(s) = sessions.iter_mut().find(|s| s.id == id) {
+            s.audio_path = audio_path;
+            write_history_atomic(&app, &sessions);
+        }
+        drop(_guard);
+        let _ = app.emit("ivy://history-updated", ());
+    }
     // Paste has already happened — nothing below this can add latency to
     // what the user is actually waiting on. Runs on its own thread so a
     // slow/cold model load never delays `ivy://dictation-complete` either.
@@ -2644,7 +2859,7 @@ fn retry_transcription(app: tauri::AppHandle, id: String, from_capsule: Option<b
         .collect();
 
     let models = models_dir(&app);
-    let text = transcribe_and_clean(&app, &models, &samples, &tone_preset).unwrap_or_default();
+    let text = transcribe_and_clean(&app, &models, &samples, &tone_preset, None).unwrap_or_default();
     
     // In-memory audio sample zeroization for sensitive speech data
     audio::zeroize_samples(&mut samples);
@@ -3689,7 +3904,7 @@ fn hide_capsule_window(app: tauri::AppHandle) {
     bridge_capsule_show(&app, false);
 }
 
-/// Loads the model in the background, with one silent practice pass, so the next dictation starts at once
+/// Loads the model in the background, with a practice pass, so the next dictation starts at once
 /// (Yash: "the first reply takes a lot of time"). At startup and when a full-screen app goes away.
 fn prewarm(app: &tauri::AppHandle) {
     if !model::is_ready() {
@@ -3732,8 +3947,10 @@ fn prewarm(app: &tauri::AppHandle) {
                     }
                 }
                 let backend = if eng.is_cpu_mode { "CPU" } else { GPU_BACKEND };
-                let _ = eng.transcribe(&vec![0.0; 16_000], &[], std::time::Duration::from_secs(60));
-                debug_log(&app, &format!("lite engine pre-warmed via {backend} in {}ms (incl. a silent warm-up pass)", t_warm.elapsed().as_millis()));
+                if let Err(e) = live::warm_up(&eng) {
+                    debug_log(&app, &format!("practice pass failed: {e}"));
+                }
+                debug_log(&app, &format!("lite engine pre-warmed via {backend} in {}ms (incl. a practice pass)", t_warm.elapsed().as_millis()));
             }
             Err(e) => {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3832,6 +4049,7 @@ fn handle_hotkey_down(app: &tauri::AppHandle) {
     let mic = settings.selected_mic.as_str();
     match audio::Recorder::start(mic) {
         Ok(recorder) => {
+            let tap = recorder.live_tap();
             *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingDictation {
                 id,
                 recorder,
@@ -3841,6 +4059,7 @@ fn handle_hotkey_down(app: &tauri::AppHandle) {
                 for_wizard,
             });
             STARTING_DICTATION.store(false, Ordering::SeqCst);
+            start_live(app, id, tap);
         }
         Err(e) => {
             debug_log(app, &format!("recorder start failed (mic={:?}): {e}", settings.selected_mic));
@@ -4685,6 +4904,7 @@ fn apply_hardware_mode() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let quiet_restart = is_quiet_restart();
     tauri::Builder::default()
         // Must be the first plugin registered. A second launch (double-
         // clicking the exe/shortcut again, or a stray installer relaunch)
@@ -4840,7 +5060,7 @@ pub fn run() {
             // Real Windows Run-key launch, not a manual one — see the
             // `--autostart` arg registered with the plugin above.
             let launched_via_autostart =
-                std::env::args().any(|a| a == "--autostart") || store::launched_by_startup_task();
+                quiet_restart || std::env::args().any(|a| a == "--autostart") || store::launched_by_startup_task();
             let mut startup_settings = load_settings(&app.handle());
             // Anything else saved by an older version (e.g. a bare "Space" that would eat the spacebar) goes back
             // to the default, and the fixed held-back paste key is restored. On a Wayland desktop Alt + Space can't
@@ -4894,7 +5114,7 @@ pub fn run() {
             // settled reads as considered, not another thing piling on).
             // Never fires on a manual launch or the first-ever run (which
             // already shows the real window for onboarding).
-            if launched_via_autostart && !first_launch {
+            if launched_via_autostart && !first_launch && !quiet_restart {
                 let app_handle_bg = app.handle().clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_secs(90));
@@ -4994,6 +5214,8 @@ pub fn run() {
             let app_handle = app.handle().clone();
             let monitor_app = app_handle.clone();
             let notice_app = app_handle.clone();
+            #[cfg(windows)]
+            watch_graphics_driver(app_handle.clone());
             gpu_monitor::start_gpu_monitor(
                 move || {
                     let s = load_settings(&monitor_app);
@@ -5122,6 +5344,19 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn restarts_after_a_driver_update_or_gpu_failure() {
+        let s = std::time::Duration::from_secs;
+        assert!(!display_driver_versions().is_empty(), "no driver version found in the registry");
+        assert_eq!(restart_reason("1", "1", s(9999), false, s(9999)), None);
+        assert_eq!(restart_reason("1", "2", s(5), false, s(9999)), None); // setup still running
+        assert_eq!(restart_reason("1", "", s(9999), false, s(9999)), None); // old driver gone, new one not in yet
+        assert!(restart_reason("1", "2", s(60), false, s(70)).is_some());
+        assert_eq!(restart_reason("1", "1", s(9999), true, s(599)), None); // no restart loop
+        assert!(restart_reason("1", "1", s(9999), true, s(600)).is_some());
+    }
 
     #[cfg(windows)]
     #[test]

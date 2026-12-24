@@ -122,7 +122,8 @@ export default function CapsuleWindow() {
           setNotice(`High GPU usage detected · switching to CPU · ${n}`);
         }, i * 1000)
       );
-      window.setTimeout(() => setNotice(`Ready · press ${key} to dictate`), 3000);
+      // "again": that first press recorded nothing (Yash read the old "press Alt + Space to dictate" as wrong, 2026-11-05).
+      window.setTimeout(() => setNotice(`Ready · press ${key} again to dictate`), 3000);
       idleTimer.current = window.setTimeout(goIdle, 6000);
     });
     // The hotkey was pressed before the speech model was in place (lib.rs handle_hotkey_down).
@@ -243,6 +244,7 @@ export default function CapsuleWindow() {
       canRetry={!!sessionId}
       touchUpStatus={touchUpStatus}
       notice={notice}
+      dictationKey={dictationKey.current}
       onRetry={retry}
       onCancel={cancel}
       onTouchUp={touchUp}

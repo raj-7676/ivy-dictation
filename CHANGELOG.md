@@ -2,6 +2,16 @@
 
 All notable changes to Ivy. Downloads are on the [Releases page](https://github.com/raj-7676/ivy-dictation/releases).
 
+## 0.3.2 (2026-12-24)
+
+- **Less waiting after you let go.** Ivy now listens and reads along while you are still talking, instead of starting when you stop. On 53 real dictations with a GeForce RTX 4060, the total wait was 1.6x shorter, and about 2x shorter for dictations over a minute. It helps without a graphics card too.
+- **Fixed: Ivy was sometimes much slower than usual (Windows).** Windows treats a program without an open window as background work and may move it to the processor's slow, power-saving cores. Ivy got slower there, and very slow when those cores were busy. Ivy now asks Windows for normal speed.
+- **Fixed: a slow first dictation after a new graphics driver or a fresh install.** The graphics card has to prepare Ivy's programs once, and your first dictation used to wait for that (5 to 9 seconds in our tests). Ivy now does it with a short practice run when it starts.
+- **Graphics driver updates while Ivy is running (Windows).** Ivy notices the new driver and restarts itself quietly in the background once you aren't using it, so it is ready for the next dictation.
+- **Big round numbers are easier to read:** "two hundred seventy million" becomes 270 million and "fifty thousand" becomes 50k. Numbers up to 10,000, phone numbers and IDs stay as digits.
+- Your text is pasted first, and History is saved after that.
+- When Ivy moves to the CPU because a game needs the graphics card, the overlay now says "Ready · press Alt + Space again to dictate", with the keys drawn as keys.
+
 ## Android 1.0.5 (2026-11-17)
 
 - **The X no longer stays on screen.** After dropping the bubble on the X, the X circle could stay behind on every screen (home, app drawer). Fixed.
@@ -43,6 +53,7 @@ All notable changes to Ivy. Downloads are on the [Releases page](https://github.
 - **Ivy for Android.** Hold the floating bubble in any app, talk, and Ivy types what you meant. Fully offline, no account, no tracking. The APK is about 22 MB and is not on the Play Store: get it from the [Releases page](https://github.com/raj-7676/ivy-dictation/releases/tag/android-v1.0.1).
 - On first start Ivy downloads its three model files once (about 1.5 GB, from Hugging Face), then never needs the internet. A dropped download resumes.
 - Tone slider after each dictation: Original, Grammar, Formal. Um and uh are removed automatically. Source is in [android/](android/).
+
 
 ## 0.3.1 (2026-11-02)
 

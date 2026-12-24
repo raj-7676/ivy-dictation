@@ -32,6 +32,8 @@ pub struct Recorder {
     device_name: String,
     // Peak of the most recent device buffer, as f32 bits.
     level: Arc<AtomicU32>,
+    // Live view of the recording so far (16 kHz mono), for transcribing while the speaker talks.
+    tap: LiveTap,
 }
 
 fn find_device(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
@@ -64,6 +66,8 @@ impl Recorder {
         let device_name_owned = device_name.to_string();
         let level = Arc::new(AtomicU32::new(0));
         let level_cb = level.clone();
+        let buffer = Arc::new(Mutex::new(Vec::<f32>::new()));
+        let buffer_thread = buffer.clone();
 
         let join = std::thread::spawn(move || {
             let host = cpal::default_host();
@@ -92,7 +96,7 @@ impl Recorder {
             let source_rate = config.sample_rate;
             let source_channels = config.channels;
 
-            let buffer = Arc::new(Mutex::new(Vec::<f32>::new()));
+            let buffer = buffer_thread;
             let buffer_cb = buffer.clone();
             let stream = match device.build_input_stream(
                 config,
@@ -154,6 +158,7 @@ impl Recorder {
                 source_channels,
                 device_name,
                 level,
+                tap: LiveTap::new(buffer, source_rate, source_channels),
             }),
             Ok(Err(e)) => {
                 let _ = join.join();
@@ -181,6 +186,11 @@ impl Recorder {
         f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
+    /// A handle that reads the recording so far as 16 kHz mono, for live transcription.
+    pub fn live_tap(&self) -> LiveTap {
+        self.tap.clone()
+    }
+
     /// Stops capture and returns mono 16kHz f32 samples, resampled from
     /// whatever the device actually recorded at.
     pub fn stop(mut self) -> Vec<f32> {
@@ -202,6 +212,102 @@ fn to_mono(interleaved: &[f32], channels: u16) -> Vec<f32> {
         .chunks(channels)
         .map(|frame| frame.iter().sum::<f32>() / frame.len() as f32)
         .collect()
+}
+
+/// The recording so far as 16 kHz mono, read while capture is still running (live transcription).
+///
+/// Every sample it hands out is exactly the sample `Recorder::stop` returns at the same position:
+/// mono is mixed frame by frame, and the resampler runs the same 1,024-sample chunks in the same
+/// order as `resample_to_16k`; only the zero-padded last chunk (which `stop` adds) is never seen here.
+#[derive(Clone)]
+pub struct LiveTap {
+    buffer: Arc<Mutex<Vec<f32>>>,
+    state: Arc<Mutex<LiveTapState>>,
+    source_rate: u32,
+    channels: usize,
+}
+
+struct LiveTapState {
+    /// Interleaved samples of `buffer` already taken.
+    read_pos: usize,
+    /// Mono samples not yet resampled (less than one chunk).
+    pending: Vec<f32>,
+    resampler: Option<FftFixedIn<f32>>,
+    out: Vec<f32>,
+    failed: bool,
+}
+
+impl Drop for LiveTapState {
+    fn drop(&mut self) {
+        zeroize_samples(&mut self.pending);
+        zeroize_samples(&mut self.out);
+    }
+}
+
+const RESAMPLE_CHUNK: usize = 1024;
+
+impl LiveTap {
+    fn new(buffer: Arc<Mutex<Vec<f32>>>, source_rate: u32, channels: u16) -> Self {
+        let resampler = if source_rate == TARGET_SAMPLE_RATE {
+            None
+        } else {
+            FftFixedIn::<f32>::new(source_rate as usize, TARGET_SAMPLE_RATE as usize, RESAMPLE_CHUNK, 1, 1).ok()
+        };
+        let failed = source_rate != TARGET_SAMPLE_RATE && resampler.is_none();
+        LiveTap {
+            buffer,
+            state: Arc::new(Mutex::new(LiveTapState { read_pos: 0, pending: Vec::new(), resampler, out: Vec::new(), failed })),
+            source_rate,
+            channels: channels.max(1) as usize,
+        }
+    }
+
+    /// All 16 kHz audio recorded so far. `None` when the live view can't match the final audio
+    /// (resampler failure, or capture already stopped); live transcription must not be used then.
+    pub fn snapshot(&self) -> Option<Vec<f32>> {
+        let mut guard = self.state.lock().ok()?;
+        let st = &mut *guard;
+        if st.failed {
+            return None;
+        }
+        let mut fresh = {
+            let buf = self.buffer.lock().ok()?;
+            let whole = (buf.len() / self.channels) * self.channels;
+            if whole < st.read_pos {
+                return None; // capture stopped and the buffer was wiped
+            }
+            let v = buf[st.read_pos..whole].to_vec();
+            st.read_pos = whole;
+            v
+        };
+        let mut mono = to_mono(&fresh, self.channels as u16);
+        zeroize_samples(&mut fresh);
+        if self.source_rate == TARGET_SAMPLE_RATE {
+            st.out.extend_from_slice(&mono);
+        } else {
+            st.pending.extend_from_slice(&mono);
+            let n_full = st.pending.len() / RESAMPLE_CHUNK * RESAMPLE_CHUNK;
+            let Some(rs) = st.resampler.as_mut() else {
+                st.failed = true;
+                return None;
+            };
+            for chunk in st.pending[..n_full].chunks(RESAMPLE_CHUNK) {
+                let mut input = [chunk.to_vec()];
+                match rs.process(&input, None) {
+                    Ok(mut r) => st.out.append(&mut r[0]),
+                    Err(_) => {
+                        st.failed = true;
+                        return None;
+                    }
+                }
+                zeroize_samples(&mut input[0]);
+            }
+            zeroize_samples(&mut st.pending[..n_full]);
+            st.pending.drain(..n_full);
+        }
+        zeroize_samples(&mut mono);
+        Some(st.out.clone())
+    }
 }
 
 fn resample_to_16k(samples: &[f32], source_rate: u32) -> Vec<f32> {
@@ -251,13 +357,26 @@ fn resample_to_16k(samples: &[f32], source_rate: u32) -> Vec<f32> {
 /// (peak/RMS < 1.6), so room noise is not blown up. One linear gain keeps the speech shape intact
 /// (no pumping, no clipping). It replaced a `dagc` AGC toward -12 dBFS that was tuned for Whisper.
 pub fn normalize_audio(samples: &[f32]) -> Vec<f32> {
+    apply_gain(samples, normalize_gain(samples))
+}
+
+/// `normalize_audio` with a gain decided earlier (`None` = left alone).
+pub fn apply_gain(samples: &[f32], gain: Option<f32>) -> Vec<f32> {
+    match gain {
+        None => samples.to_vec(),
+        Some(gain) => samples.iter().map(|&s| (s * gain).clamp(-1.0, 1.0)).collect(),
+    }
+}
+
+/// The gain `normalize_audio` applies, or `None` when it leaves the audio alone.
+pub fn normalize_gain(samples: &[f32]) -> Option<f32> {
     if samples.is_empty() {
-        return Vec::new();
+        return None;
     }
     let peak = samples.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
     // Leave true silence (< 0.01) and already-loud-enough audio (peak >= 0.70) alone entirely.
     if peak < 0.01 || peak >= 0.70 {
-        return samples.to_vec();
+        return None;
     }
 
     let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
@@ -266,13 +385,12 @@ pub fn normalize_audio(samples: &[f32]) -> Vec<f32> {
     // Pure uniform noise/tones have peak/rms <= 1.5; real speech contrast has peak/rms >= 2.0.
     // Leave uniform signals alone (does not amplify pure noise).
     if rms <= 0.0 || (peak / rms) < 1.6 {
-        return samples.to_vec();
+        return None;
     }
 
     // Peak-normalising: scale so the peak is 0.7, gain capped at 20x (Task 7).
     // Linear scaling preserves speech formants without dynamic pumping or hard-clipping distortion.
-    let gain = (0.7 / peak).min(20.0);
-    samples.iter().map(|&s| (s * gain).clamp(-1.0, 1.0)).collect()
+    Some((0.7 / peak).min(20.0))
 }
 
 /// Zeroizes an in-memory audio sample slice to prevent sensitive recorded speech from lingering in memory.

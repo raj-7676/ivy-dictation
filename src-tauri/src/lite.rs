@@ -1,5 +1,6 @@
 use std::ffi::{c_char, CStr, CString};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -25,10 +26,14 @@ const MMPROJ_NAME: &str = "mmproj-ivy-lite-f16.gguf";
 pub struct LiteEngine {
     _backend: Arc<LlamaBackend>,
     model: LlamaModel,
-    mtmd_ctx: *mut llama_cpp_sys_2::mtmd_context,
-    lctx: *mut llama_cpp_sys_2::llama_context,
+    pub(crate) mtmd_ctx: *mut llama_cpp_sys_2::mtmd_context,
+    pub(crate) lctx: *mut llama_cpp_sys_2::llama_context,
     pub is_cpu_mode: bool,
-    inference_lock: Mutex<()>,
+    pub(crate) inference_lock: Mutex<()>,
+    /// Bumped whenever the model's memory (KV cache) is cleared, so live reading (live.rs) knows its memory is gone.
+    epoch: AtomicU64,
+    /// The system prompt kept in memory between live dictations: its tokens, its end position, and the epoch.
+    prefix_cache: Mutex<Option<(Vec<i32>, i32, u64)>>,
 }
 
 unsafe impl Send for LiteEngine {}
@@ -116,6 +121,7 @@ impl LiteEngine {
             return Err(format!("Lite mmproj not found: {}", mmproj_path.display()));
         }
 
+        crate::live::opt_out_of_power_throttling();
         let backend = get_or_init_backend()?;
         let mparams = LlamaModelParams::default().with_n_gpu_layers(if is_cpu_mode { 0 } else { 99 });
         // With no layers on it, llama.cpp still sent the prompt's large operations to the graphics card
@@ -132,6 +138,8 @@ impl LiteEngine {
             .map_err(|e| e.to_string())?;
 
         let threads = std::cmp::min(std::thread::available_parallelism().map_or(4, |n| n.get() as i32), 8);
+        // IVY_THREADS overrides the thread count (regression tests emulate weaker CPUs with it).
+        let threads = std::env::var("IVY_THREADS").ok().and_then(|v| v.parse::<i32>().ok()).filter(|&t| t > 0).unwrap_or(threads);
         let mut mtmd_params = unsafe { llama_cpp_sys_2::mtmd_context_params_default() };
         mtmd_params.use_gpu = !is_cpu_mode;
         mtmd_params.print_timings = false;
@@ -150,6 +158,12 @@ impl LiteEngine {
         cparams.n_ubatch = 512;
         cparams.n_threads = threads;
         cparams.n_threads_batch = threads;
+        // Live reading (live.rs) writes its draft in a second sequence that shares the audio's memory cells.
+        // IVY_LEGACY_CTX=1 keeps the released app's single-sequence context (regression baseline).
+        if std::env::var("IVY_LEGACY_CTX").map_or(true, |v| v != "1") {
+            cparams.n_seq_max = 2;
+            cparams.kv_unified = true;
+        }
 
         let lctx = unsafe { llama_cpp_sys_2::llama_new_context_with_model(raw_model, cparams) };
         if lctx.is_null() {
@@ -169,8 +183,43 @@ impl LiteEngine {
             mtmd_ctx,
             lctx,
             is_cpu_mode,
+            epoch: AtomicU64::new(1),
+            prefix_cache: Mutex::new(None),
             inference_lock: Mutex::new(()),
         })
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Clears the model's memory (KV cache); live reading and the kept system prompt start over.
+    pub(crate) fn clear_memory(&self) {
+        clear_kv_cache(self.lctx);
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut c) = self.prefix_cache.lock() {
+            *c = None;
+        }
+    }
+
+    /// End position of the system prompt if exactly these tokens are still in memory from earlier.
+    pub(crate) fn cached_prefix(&self, tokens: &[i32]) -> Option<i32> {
+        let c = self.prefix_cache.lock().ok()?;
+        match c.as_ref() {
+            Some((t, n, e)) if t.as_slice() == tokens && *e == self.epoch() => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_cached_prefix(&self, tokens: Vec<i32>, n_past: i32) {
+        if let Ok(mut c) = self.prefix_cache.lock() {
+            *c = Some((tokens, n_past, self.epoch()));
+        }
+    }
+
+    pub(crate) fn vocab(&self) -> *const llama_cpp_sys_2::llama_vocab {
+        let raw_model: *mut llama_cpp_sys_2::llama_model = unsafe { std::mem::transmute_copy(&self.model) };
+        unsafe { llama_cpp_sys_2::llama_model_get_vocab(raw_model) }
     }
 
     /// Transcribe 16 kHz mono f32 audio with self-corrections resolved via fine-tuned merged weights.
@@ -196,7 +245,7 @@ impl LiteEngine {
         if samples.is_empty() {
             return Ok(String::new());
         }
-        clear_kv_cache(self.lctx);
+        self.clear_memory();
 
         let bitmap = unsafe { llama_cpp_sys_2::mtmd_bitmap_init_from_audio(samples.len(), samples.as_ptr()) };
         if bitmap.is_null() {
@@ -248,13 +297,13 @@ impl LiteEngine {
             llama_cpp_sys_2::mtmd_input_chunks_free(chunks);
         }
         if eval_res != 0 {
-            clear_kv_cache(self.lctx);
+            self.clear_memory();
             return Err(format!("mtmd_helper_eval_chunks failed with code {eval_res}"));
         }
 
         let max_new_tokens = (samples.len() as f32 / 16000.0 * 6.0) as usize + 64;
         let text = self.greedy_decode(new_n_past, max_new_tokens, deadline);
-        clear_kv_cache(self.lctx);
+        self.clear_memory();
         let trimmed = text?.trim()
             .trim_end_matches("<|im_end|>")
             .trim_end_matches("<|endoftext|>")
@@ -278,6 +327,7 @@ impl LiteEngine {
             }
             let logits = unsafe { llama_cpp_sys_2::llama_get_logits_ith(self.lctx, -1) };
             if logits.is_null() {
+                result = Err("no output from the model (GPU lost?)".to_string());
                 break;
             }
             let logits_slice = unsafe { std::slice::from_raw_parts(logits, n_vocab as usize) };

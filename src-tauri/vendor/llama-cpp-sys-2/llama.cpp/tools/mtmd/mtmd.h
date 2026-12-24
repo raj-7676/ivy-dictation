@@ -118,6 +118,12 @@ struct mtmd_context_params {
 
 MTMD_API const char * mtmd_default_marker(void);
 
+// IVY PATCH (live transcription, Qwen3-ASR audio only): pin the clip-wide log-mel maximum used to normalize audio
+// (pinned=false: use each clip's own maximum, upstream behaviour), and read the maximum the last audio clip had
+// before any pinning. Process-wide; Ivy runs one model at a time and serializes inference.
+MTMD_API void   mtmd_ivy_pin_mel_max(bool pinned, double value);
+MTMD_API double mtmd_ivy_last_mel_max(void);
+
 MTMD_API struct mtmd_context_params mtmd_context_params_default(void);
 
 // initialize the mtmd context

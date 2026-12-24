@@ -666,6 +666,23 @@ Section Install
 
   !insertmacro CheckIfAppIsRunning "${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
+  ; Ivy: a closed Ivy can hold its program file for some seconds (it gives back the GPU first). A silent setup then
+  ; skipped the file, left the old Ivy in place and still reported success (2026-12-24). Wait for it, 20 s at most.
+  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    StrCpy $R9 0
+    ${Do}
+      ClearErrors
+      FileOpen $R8 "$INSTDIR\${MAINBINARYNAME}.exe" a
+      ${IfNot} ${Errors}
+        FileClose $R8
+        ${ExitDo}
+      ${EndIf}
+      Sleep 500
+      IntOp $R9 $R9 + 1
+    ${LoopUntil} $R9 >= 40
+    ClearErrors
+  ${EndIf}
+
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
 

@@ -3738,7 +3738,13 @@ float * llama_get_logits(llama_context * ctx) {
 }
 
 float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
-    ctx->synchronize();
+    // Ivy: see llama_decode
+    try {
+        ctx->synchronize();
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+        return nullptr;
+    }
 
     float * res = nullptr;
 
@@ -3903,7 +3909,12 @@ void llama_memory_clear(llama_memory_t mem, bool data) {
         return;
     }
 
-    mem->clear(data);
+    // Ivy: see llama_decode
+    try {
+        mem->clear(data);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, err.what());
+    }
 }
 
 bool llama_memory_seq_rm(
@@ -4128,12 +4139,18 @@ int32_t llama_encode(
 int32_t llama_decode(
         llama_context * ctx,
           llama_batch   batch) {
-    const int ret = ctx->decode(batch);
-    if (ret != 0 && ret != 1) {
-        LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
-    }
+    // Ivy: a lost GPU (driver updated or reset) throws here; through the C API that ended the whole app.
+    try {
+        const int ret = ctx->decode(batch);
+        if (ret != 0 && ret != 1) {
+            LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
+        }
 
-    return ret;
+        return ret;
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: failed to decode: %s\n", __func__, err.what());
+        return -3;
+    }
 }
 
 //

@@ -29,6 +29,8 @@ interface FloatingCapsuleProps {
   touchUpStatus?: 'offer' | 'loading' | 'done' | 'clean' | 'error';
   /** Text for `mode === 'notice'` (GPU too busy, speech model not ready). */
   notice?: string;
+  /** The dictation key's label ("Alt + Space"): drawn as keycaps in the "Ready" notice. */
+  dictationKey?: string;
   onRetry?: () => void;
   onCancel?: () => void;
   onTouchUp?: () => void;
@@ -56,6 +58,7 @@ export const FloatingCapsule: React.FC<FloatingCapsuleProps> = ({
   activeTone,
   activeApp,
   handsFreeKey,
+  dictationKey,
   pasted = true,
   canRetry,
   manualPasteHotkey,
@@ -446,7 +449,33 @@ export const FloatingCapsule: React.FC<FloatingCapsuleProps> = ({
                   <AlertTriangle className="w-3 h-3 text-[#E59530]" />
                 </div>
               )}
-              <span className={`text-[11.5px] font-medium text-white ${MESSAGE_FIT}`}>{notice}</span>
+              {notice.startsWith('Ready') && dictationKey ? (
+                // After the GPU-busy switch: the key drawn as real keycaps, so "Alt + Space" can't be misread as
+                // the Alt + V paste hint (Yash, 2026-11-05).
+                <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-white/85 whitespace-nowrap">
+                  <span className="text-emerald-400 font-semibold">Ready</span>
+                  <span className="text-white/40">·</span>
+                  <span>press</span>
+                  <motion.span
+                    className="flex items-center gap-1"
+                    initial={{ scale: 1 }}
+                    animate={{ scale: [1, 1.08, 1, 1.08, 1] }}
+                    transition={{ duration: 1.2, delay: 0.25, ease: 'easeInOut' }}
+                  >
+                    {dictationKey.split(' + ').map((k, i) => (
+                      <span key={k} className="flex items-center gap-1">
+                        {i > 0 && <span className="text-white/40 text-[10px]">+</span>}
+                        <kbd className="min-w-[22px] h-[18px] px-1.5 flex items-center justify-center rounded-[5px] bg-white/[0.14] border border-white/25 border-b-2 border-b-white/35 font-sans text-[10.5px] font-semibold text-white leading-none">
+                          {k}
+                        </kbd>
+                      </span>
+                    ))}
+                  </motion.span>
+                  <span>again to dictate</span>
+                </span>
+              ) : (
+                <span className={`text-[11.5px] font-medium text-white ${MESSAGE_FIT}`}>{notice}</span>
+              )}
             </motion.div>
           )}
 
