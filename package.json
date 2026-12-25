@@ -18,21 +18,21 @@
   "dependencies": {
     "@fontsource/gabarito": "^5.3.1",
     "@fontsource/unbounded": "^5.3.1",
-    "@tailwindcss/vite": "^4.3.3",
-    "@tauri-apps/api": "^2.11.1",
-    "@vitejs/plugin-react": "^6.1.1",
-    "lucide-react": "^0.546.0",
-    "motion": "^12.23.24",
-    "react": "^19.0.1",
-    "react-dom": "^19.0.1"
+    "@tailwindcss/vite": "^4.3.5",
+    "@tauri-apps/api": "^2.13.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "lucide-react": "^1.94.0",
+    "motion": "^15.0.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.11.4",
-    "@types/node": "^22.14.0",
-    "@types/react": "^19.3.0",
+    "@tauri-apps/cli": "^2.13.1",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "tailwindcss": "^4.3.3",
-    "typescript": "^7.0.2",
-    "vite": "^8.3.5"
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5"
   }
 }
