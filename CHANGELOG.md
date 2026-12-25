@@ -15,6 +15,7 @@ All notable changes to Ivy. Downloads are on the [Releases page](https://github.
 - **Smooth while Ivy works, and so is everything else.** Ivy's model now lets the screen go first on the graphics card. The overlay keeps its full speed while Ivy reads and writes, and a game or video next to it no longer stutters when you dictate (needs "Hardware-accelerated GPU scheduling" in Windows, on by default on most Windows 11 PCs).
 - **Smooth on small PCs too.** The overlay keeps 60 pictures a second or more (or all that a slower screen can show), also while a small processor is busy writing your text, and draws nothing at all once it is closed.
 - **Fixed: the first dictation into a browser you had just opened wasn't pasted.** Browsers, and apps built like them (WhatsApp, Discord, VS Code), need a moment before they tell Windows where their text box is. Ivy asked once, heard "no text box" and kept your words for Alt + V. It now asks early and asks again.
+- **Fixed: your own copied text could get lost** when two pastes came within a second of each other. Ivy borrows the clipboard for a moment and now always gives back what you had on it.
 - **Fixed: a very slow PC could lose a long dictation.** In processor mode Ivy gave up after a fixed time, even when it was still writing.
 - **Fixed: the first key press after the X did nothing.** Closing a hands-free dictation with the X left Ivy waiting for it to end, so your next press was lost.
 - **Fixed: a new recording could lose its overlay** when an earlier dictation was cancelled just before.

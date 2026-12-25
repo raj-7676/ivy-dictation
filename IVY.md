@@ -82,9 +82,11 @@ Chat history does not persist between sessions. This file is the persistent memo
 - **A physically held Alt merges into the synthetic keys** (`Ctrl+Alt+V` = `WM_SYSKEYDOWN`, which text boxes ignore). `release_held_modifiers()` waits up to 350ms for release, then sends explicit key-ups. Send `Ctrl`/`V` down/up as one atomic `SendInput` batch.
 - **Never steal focus.** Overlays use `SW_SHOWNA` plus `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`. Send the keystroke before showing any confirmation UI.
 - **The capsule must not show over the wizard, and must work everywhere else.** `bridge_capsule_show` (the single choke point) hides it only when `WIZARD_ACTIVE` (set by `FirstRunView.tsx` via `set_wizard_active`) **and** the main window is focused. Mount alone isn't enough: closing the window to the tray keeps the wizard mounted.
-- **The foreground check is a 300ms poll, not a single snapshot.** A brief flicker from the capsule itself used to count as an app switch. Re-check focus right before the keystroke; the slider's `Ctrl+Z` can come many seconds after the paste.
+- **The foreground check is a 300ms poll, not a single snapshot.** A brief flicker from the capsule itself used to count as an app switch. Re-check focus right before the keystroke; the slider's swap can come many seconds after the paste.
 - **Explorer/desktop pass foreground checks but discard typing** (`is_explorer_shell`). Elevated windows can't receive injected input at all (UIPI).
-- **Restore the clipboard conditionally.** Wait 800ms, then restore only if the clipboard still holds Ivy's text. A short delay races slow apps.
+- **Restore the clipboard conditionally.** Wait 800ms, then restore only if the clipboard still holds Ivy's text. A short delay races slow apps. Pastes can come closer together than that (dictate, then a tone): `borrow_clipboard`/`return_clipboard` keep the user's own clipboard across them, and only the newest paste gives it back. An older timer once put the previous text back between set and `Ctrl+V`.
+- **A browser answers "no text box" for its first ~50 ms.** Chromium apps start describing their page only when first asked (UI Automation). `has_text_focus` is asked at key press and repeated up to 10 times.
+- **Slate (Discord) reads the page's selection at most every 100 ms.** `select_pasted` waits 150 ms before the paste, else the new text lands after the old.
 - **The no-text-field fallback never touches the real clipboard.** The text waits in `MANUAL_PASTE_TEXT`. Overwriting it once silently destroyed a copied API key.
 - **Never open the mic twice.** A WebView2 `getUserMedia` on the same device while cpal records delayed and zeroed Ivy's capture. UI meters use `ivy://mic-level` from Rust's recorder.
 - **cpal `Xrun` ("buffer underrun or overrun") is not a failure.** It's WASAPI's DATA_DISCONTINUITY flag and fires on good recordings. Don't build error messages on it.
@@ -154,7 +156,7 @@ The only runtime choice is **GPU or CPU** (the setup wizard, or Settings → Har
 - The slider shows for 7 s after every real paste, and stays while the pointer is on it or a version is being written. "Original" always brings back the spoken words. Versions already written are kept for that dictation.
 - The model runs in its own llama.cpp context, greedy, and is freed 5 minutes after its last use. It uses the GPU when 3.2 GB are free there, else the CPU. Moving the pointer onto the slider loads it.
 - The checks at the end of `rewrite.rs` decide whether an answer may stand in for the user's words; a refused answer leaves the text alone. Formal is for English.
-- The swap is `Ctrl+Z`, then a re-paste, after a focus re-check (Backspaces in a terminal). History is updated. **Known limit:** typing more after the paste and then picking a tone makes `Ctrl+Z` undo the typing.
+- The swap selects exactly the pasted words through UI Automation (`select_pasted`) and pastes over them, after a focus re-check, so text typed before or after stays. Terminals (console windows, xterm.js) get Backspaces; an app that doesn't show its text (Monaco without accessibility, Ace) gets `Ctrl+Z`, where typing after the paste is undone instead. History is updated.
 - Times: a sentence takes about 0.3 s on an RTX 4060 and 1-4 s on an i7. On two slow cores: 26 s to load, then 8 s.
 - **History titles** use `heuristic_title` (first 4-6 words, no AI).
 
@@ -295,6 +297,7 @@ Measured on Yash's RTX 4060 laptop GPU and Intel Core i7 (§23):
 | Date | `cargo test --lib` (serial) | Notes |
 |---|---|---|
 | 2026-12-25 (0.4.0) | **65 passed, 0 failed, 5 ignored** (release build) | Slider, honey, live reading, driver watch, Linux and Mac removed. Overlay 72 pictures a second on a 144 Hz screen while speaking and writing; also with everything held to two slow cores. Installed setup scanned with Defender: clean. |
+| 2026-12-25 (0.4.0, release) | **65 passed, 0 failed, 5 ignored** | Installed build: paste + every tone exact in 14 web editors (Chrome, Edge), VS Code editor and terminal, console, Windows/rich/WPF boxes; 148 swaps in a minute, 0 wrong, memory flat, own clipboard back. 43 real recordings: 42 the same word for word, 1 differs in a comma. 300 s recording stops itself; 300 s of speech written in 12 s. Kill mid-work, broken data files, uninstall, offline install, 0.3.1 → 0.4.0 update, Store build (staged): ok. Not tested: Word (its licence on the test PC had expired), WACK. |
 | 2026-09-24 | 50 passed, 2 failed (Qwen timeouts, parallel) | Moonshine → Whisper large-v3-turbo |
 | 2026-09-27 | 53 passed | AI stage rewrite (tagged prompt + examples, `check_ai_faithful`, formatting after AI), Alt-menu paste fix, settings-save race fix |
 | 2026-09-27 (late) | **52 passed, 0 failed, 1 ignored** | Silent-drop guard, "no, no" example; repo cleanup (dead code, unused files/deps, stale docs, installer 1.5B → 3B, `package-installer` target dir) |
