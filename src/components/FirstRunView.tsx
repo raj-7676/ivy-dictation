@@ -464,7 +464,7 @@ const StepCorrection: React.FC<{ hotkey: string; dictation: ReturnType<typeof us
 };
 
 const PRIVACY: [string, string][] = [
-  ['100% offline', 'Your voice never goes to a server. Ivy goes online only when you check for updates.'],
+  ['100% offline', 'Your voice never goes to a server. Ivy goes online only when you check for updates or download Grammar and Formal.'],
   ['Deleted after 24 hours', 'Recordings and text are removed by themselves. You can keep them up to 7 days in History.'],
   ['Clear it anytime', 'One button in History deletes everything. Your streak and word count stay.'],
   ['No account', 'Nothing to sign up for, and nothing is collected about you. The code is public.'],

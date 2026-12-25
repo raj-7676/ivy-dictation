@@ -10,7 +10,7 @@ Only the latest release gets security fixes. Please update before reporting.
 
 | Version | Supported |
 |---|---|
-| 0.2.3 (latest) | Yes |
+| 0.4.0 (latest) | Yes |
 | Older | No |
 
 ## Reporting a vulnerability
@@ -61,14 +61,14 @@ responding, you may disclose after 90 days.
 
 ## How Ivy protects you
 
-- **No network, except one model download and checks you ask for.** Ivy sends nothing anywhere: no
+- **No network, except the model downloads and checks you ask for.** Ivy sends nothing anywhere: no
   telemetry, no analytics, no accounts, no automatic updates. **Check for updates** in Settings (since 0.2.7)
-  asks GitHub for the latest release only when you press it; **Download & install** fetches that release's
-  setup and checks it against the release's SHA256SUMS.txt before running it. Otherwise, its only connection
-  is downloading its speech model, once, when the model
-  isn't installed yet (since 0.2.5; before that, setup downloaded it): HTTPS requests to this repository's
-  release, which carry nothing but the file name, the byte range and Ivy's version number. The model must match SHA-256
-  fingerprints built into Ivy, or it is deleted. To keep Ivy fully offline, put the model files next to the
+  asks GitHub for the latest release only when you press it; **Install** fetches that release's
+  setup and checks it against the release's SHA256SUMS.txt before running it. Otherwise it only downloads its
+  models, once each: the speech model when it isn't installed yet (since 0.2.5; before that, setup downloaded it),
+  from this repository's release, and the Grammar and Formal model (since 0.4.0) from Ivy's Hugging Face page, only
+  after you press **Download**. Those are HTTPS requests that carry nothing but the file name, the byte range and
+  Ivy's version number. A model must match SHA-256 fingerprints built into Ivy, or it is deleted. To keep Ivy fully offline, put the model files next to the
   setup file: setup copies them in (checked against the same fingerprints) and Ivy never connects.
   The app's Content Security Policy only allows local content. (Before 0.1.5, the main window linked
   to Google Fonts, so it opened a connection to fonts.googleapis.com at startup. No text or audio

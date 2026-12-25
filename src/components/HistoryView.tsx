@@ -72,7 +72,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
         setPastedId(session.id);
         setTimeout(() => setPastedId(null), 1800);
       } else {
-        setToast('Copied — no text box found');
+        setToast('No text box found. Click in one and press Alt + V.');
       }
     } catch {
       setFailedId(session.id);
@@ -100,7 +100,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
           wordsCount: res.wordsCount,
         };
         onUpdateSession?.(updated);
-        setToast(res.pasted ? 'Transcribed and pasted!' : 'Transcribed & copied to clipboard!');
+        setToast(res.pasted ? 'Transcribed and pasted!' : 'Transcribed again. Alt + V pastes it.');
       } else {
         setToast('Transcription completed');
       }

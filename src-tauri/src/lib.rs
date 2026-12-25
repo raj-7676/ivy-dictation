@@ -261,6 +261,54 @@ impl SavedClipboard {
     }
 }
 
+/// The newest paste's number, its text, and what the user had on the clipboard before Ivy borrowed it.
+static BORROWED: Mutex<(u64, Option<(String, SavedClipboard)>)> = Mutex::new((0, None));
+
+/// Puts `text` on the clipboard for one paste. Pastes can follow each other faster than the clipboard goes back
+/// (dictate, then pick a tone), so what is kept is always the user's own, never the text of the paste before.
+/// None when another program won't let go of the clipboard: a Ctrl+V would then paste that program's text.
+fn borrow_clipboard(text: &str) -> Option<u64> {
+    let mut borrowed = BORROWED.lock().unwrap_or_else(|e| e.into_inner());
+    let now = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok());
+    let users = match borrowed.1.take() {
+        Some((ours, users)) if now.as_deref() == Some(ours.as_str()) => users,
+        _ => SavedClipboard::capture(),
+    };
+    borrowed.0 += 1;
+    let set = (0..10).any(|_| {
+        set_clipboard_private(text).is_ok() || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            false
+        }
+    });
+    if !set {
+        users.restore();
+        return None;
+    }
+    borrowed.1 = Some((text.to_string(), users));
+    Some(borrowed.0)
+}
+
+/// Gives the user's clipboard back, unless a newer paste is using it or something new was copied meanwhile.
+fn return_clipboard(paste: u64) {
+    let mut borrowed = BORROWED.lock().unwrap_or_else(|e| e.into_inner());
+    if borrowed.0 != paste {
+        return;
+    }
+    let Some((ours, users)) = borrowed.1.take() else { return };
+    if arboard::Clipboard::new().and_then(|mut c| c.get_text()).is_ok_and(|now| now == ours) {
+        users.restore();
+    }
+}
+
+/// `return_clipboard`, once the app has surely read its paste.
+fn return_clipboard_soon(paste: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        return_clipboard(paste);
+    });
+}
+
 fn default_glass_opacity() -> f64 {
     90.0
 }
@@ -1047,11 +1095,14 @@ fn is_explorer_shell(hwnd: isize) -> bool {
 // "Pasted to Nexus" (Yash, 2026-10-07). A Win32 caret settles it for native apps; otherwise UI Automation
 // asks for the focused element. Unknown (UI Automation fails, or focus sits in another process) counts as
 // a text field, which is how every paste worked before this check.
+//
+// Asked again for a moment before it is a no: Chromium (browsers, WhatsApp, Discord, VS Code) starts to describe its
+// page only at the first question, and until then the focus is just "a window" (46 ms measured, 2026-12-25). The first
+// dictation into a browser that was just opened used to be held back for Alt + V because of that.
 fn has_text_focus(hwnd: isize) -> bool {
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_DocumentControlTypeId,
-        UIA_EditControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
+        IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextPatternId,
+        UIA_ValuePatternId,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
     unsafe {
@@ -1061,25 +1112,70 @@ fn has_text_focus(hwnd: isize) -> bool {
         if GetGUIThreadInfo(thread, &mut gui).is_ok() && !gui.hwndCaret.0.is_null() {
             return true;
         }
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else {
-            return true;
-        };
-        let Ok(el) = uia.GetFocusedElement() else {
-            return true;
-        };
-        if el.CurrentProcessId().map_or(true, |p| p as u32 != pid) {
-            return true;
+        for try_ in 0..10 {
+            if try_ > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            let Some(el) = focused_element() else { return true };
+            if el.CurrentProcessId().map_or(true, |p| p as u32 != pid) {
+                return true;
+            }
+            let kind = el.CurrentControlType().unwrap_or_default();
+            if kind == UIA_EditControlTypeId
+                || kind == UIA_DocumentControlTypeId
+                || el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).is_ok()
+                || el
+                    .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                    .and_then(|v| v.CurrentIsReadOnly())
+                    .map_or(false, |read_only| !read_only.as_bool())
+            {
+                return true;
+            }
         }
-        let kind = el.CurrentControlType().unwrap_or_default();
-        kind == UIA_EditControlTypeId
-            || kind == UIA_DocumentControlTypeId
-            || el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).is_ok()
-            || el
-                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                .and_then(|v| v.CurrentIsReadOnly())
-                .map_or(false, |read_only| !read_only.as_bool())
+        false
     }
+}
+
+/// What has the keyboard, as UI Automation sees it.
+fn focused_element() -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+    use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?.GetFocusedElement().ok()
+    }
+}
+
+/// Selects `text` where Ivy just pasted it (the last place before the caret), so that the next paste replaces exactly
+/// those words. Undo is less exact: Slate (Discord) takes back what was typed before the paste along with it, and
+/// anything typed after the paste would go instead of it. False when the app doesn't show its text; Ctrl+Z has to do
+/// then. Also for code editors that keep a tiny hidden box for the keyboard (Ace): what is selected there doesn't count.
+fn select_pasted(text: &str) -> bool {
+    use windows::Win32::UI::Accessibility::{IUIAutomationTextPattern, TextPatternRangeEndpoint_End, UIA_TextPatternId};
+    let find = || unsafe {
+        let el = focused_element()?;
+        let place = el.CurrentBoundingRectangle().ok()?;
+        if place.right - place.left < 40 {
+            return None;
+        }
+        let field = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+        let caret = field.GetSelection().ok()?.GetElement(0).ok()?;
+        let before = field.DocumentRange().ok()?;
+        before.MoveEndpointByRange(TextPatternRangeEndpoint_End, &caret, TextPatternRangeEndpoint_End).ok()?;
+        before.FindText(&windows::core::BSTR::from(text), true, false).ok()?.Select().ok()?;
+        Some(field)
+    };
+    let Some(field) = find() else { return false };
+    // Asked is not done: the page gets there a moment later (20 ms measured), and some never do.
+    let done = (0..15).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        unsafe { field.GetSelection().and_then(|s| s.GetElement(0)).and_then(|r| r.GetText(-1)) }.is_ok_and(|s| s == text)
+    });
+    if done {
+        // Slate looks at the page's selection at most every 100 ms; pasted sooner, the new text lands after the old.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    done
 }
 
 /// Ivy's own windows as foreground ids (`capture_foreground_hwnd`): the capsule's and the main window's handles.
@@ -1295,14 +1391,14 @@ fn validate_settings(s: &SettingsConfig) -> Result<(), String> {
     if s.selected_mic.len() > 256 {
         return Err("selected microphone identifier too long".into());
     }
-    if s.snippets.len() > 200 || s.snippets.iter().any(|x| x.trigger.len() > 80 || x.text.len() > 5000 || snippet_key(&x.trigger).is_empty()) {
+    if s.snippets.len() > 200 || s.snippets.iter().any(|x| x.trigger.chars().count() > 80 || x.text.chars().count() > 5000 || snippet_key(&x.trigger).is_empty()) {
         return Err("A snippet needs a trigger (up to 80 characters) and text up to 5,000 characters; 200 at most.".into());
     }
     if s.personal_dictionary.len() > 5000 {
         return Err("personal dictionary exceeds maximum allowable entries (5000)".into());
     }
     for word in &s.personal_dictionary {
-        if word.len() > 100 {
+        if word.chars().count() > 100 {
             return Err("personal dictionary word exceeds maximum length (100 chars)".into());
         }
     }
@@ -2554,9 +2650,19 @@ fn is_terminal(hwnd: isize) -> bool {
         "alacritty.exe", "wezterm-gui.exe", "putty.exe", "warp.exe", "tabby.exe",
     ];
     unsafe {
+        let hwnd = windows::Win32::Foundation::HWND(hwnd as *mut _);
+        // Windows names the program in a console window as its owner (python.exe, node.exe, wsl.exe), so that one goes
+        // by its class.
+        let mut class = [0u16; 32];
+        let n = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut class) as usize;
+        if String::from_utf16_lossy(&class[..n]) == "ConsoleWindowClass" {
+            return true;
+        }
         let mut pid = 0u32;
-        GetWindowThreadProcessId(windows::Win32::Foundation::HWND(hwnd as *mut _), Some(&mut pid));
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        // xterm.js: the terminal inside VS Code, Cursor and web pages.
         TERMINALS.contains(&exe_name_for_pid(pid).to_lowercase().as_str())
+            || focused_element().and_then(|e| e.CurrentClassName().ok()).is_some_and(|c| c.to_string().contains("xterm"))
     }
 }
 
@@ -2632,7 +2738,7 @@ fn set_text_tone(app: tauri::AppHandle, id: String, tone: String) -> Result<(), 
         return Err(MOVED.into());
     }
     release_held_modifiers();
-    let gone = if is_terminal(target) { send_backspaces(now.chars().count()) } else { send_ctrl_key(0x5A) }; // VK_Z
+    let gone = if is_terminal(target) { send_backspaces(now.chars().count()) } else { select_pasted(&now) || send_ctrl_key(0x5A) }; // VK_Z
     if !gone {
         return Err("Couldn't take the old text back".into());
     }
@@ -3065,15 +3171,10 @@ fn paste_text(text: String, target: Option<isize>) -> bool {
             return false;
         }
     }
-    // Read before overwriting — this is the one and only chance to know
-    // what the clipboard held before Ivy clobbered it, needed to restore it
-    // afterwards.
-    let previous_clipboard = SavedClipboard::capture();
-    let expected_text = text.clone();
     // A target app can still swallow a Ctrl+V that SendInput reports as sent,
     // so Alt+V must always be able to re-paste the latest transcript.
     *MANUAL_PASTE_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.clone());
-    let _ = set_clipboard_private(&text);
+    let Some(paste) = borrow_clipboard(&text) else { return false };
     std::thread::sleep(std::time::Duration::from_millis(60));
     unsafe {
         // Re-check right before sending keys — the sleep above is enough
@@ -3081,7 +3182,7 @@ fn paste_text(text: String, target: Option<isize>) -> bool {
         // user's clipboard back now: the transcript must not be left on it
         // (Alt+V still has it in MANUAL_PASTE_TEXT).
         if GetForegroundWindow().0 as isize != target {
-            previous_clipboard.restore();
+            return_clipboard(paste);
             return false;
         }
     }
@@ -3092,28 +3193,7 @@ fn paste_text(text: String, target: Option<isize>) -> bool {
         // return): no real text-field edit happened there.
         *LAST_PASTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
 
-        // Real bug caught live: this path (the normal automatic paste, run
-        // on every single successful dictation) set the real clipboard to
-        // the transcript but never restored it — unlike
-        // `paste_manual_clipboard`'s Alt+V fallback, which already does
-        // this correctly. Left unrestored, ANY later real Ctrl+V (to paste
-        // something completely unrelated) would silently paste the last
-        // dictation instead, until the user happened to copy something new
-        // over it. Same restore pattern as the manual path: only restore if
-        // the clipboard still holds what Ivy put there — if the user or
-        // another app copied something new in the meantime, leave it alone.
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(800));
-            if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                if let Ok(curr) = clipboard.get_text() {
-                    if curr == expected_text {
-                        drop(clipboard);
-                        previous_clipboard.restore();
-                        log::debug!("Ivy: restored the real clipboard after auto-paste");
-                    }
-                }
-            }
-        });
+        return_clipboard_soon(paste);
     }
     ok
 }
@@ -3432,6 +3512,8 @@ fn handle_hotkey_down(app: &tauri::AppHandle) {
     let for_wizard = WIZARD_ACTIVE.load(Ordering::SeqCst) && fg != 0 && fg == main_hwnd;
     if target_hwnd != 0 {
         *LAST_EXTERNAL_HWND.lock().unwrap_or_else(|e| e.into_inner()) = target_hwnd;
+        // Gets a browser to start describing its page now (see `has_text_focus`), long before the paste asks.
+        std::thread::spawn(move || has_text_focus(target_hwnd));
     }
     let active_app = foreground_app_label();
     let settings = load_settings(app);
@@ -3897,36 +3979,13 @@ fn paste_manual_clipboard(app: &tauri::AppHandle) {
 
     let active_app = foreground_app_label();
 
-    // Read before overwriting — this is the one and only chance to know
-    // what the clipboard held before Ivy temporarily swaps it out.
-    let previous_clipboard = SavedClipboard::capture();
-    if arboard::Clipboard::new().is_ok() {
-        if set_clipboard_private(&text).is_err() {
-            debug_log(app, "manual-paste: couldn't access the clipboard");
-            position_capsule_window(app);
-            bridge_capsule_show(app, true);
-            let _ = app.emit(
-                "ivy://manual-paste",
-                ManualPastePayload {
-                    pasted: false,
-                    active_app,
-                },
-            );
-            return;
-        }
-    } else {
-        debug_log(app, "manual-paste: couldn't open clipboard");
+    let Some(paste) = borrow_clipboard(&text) else {
+        debug_log(app, "manual-paste: couldn't access the clipboard");
         position_capsule_window(app);
         bridge_capsule_show(app, true);
-        let _ = app.emit(
-            "ivy://manual-paste",
-            ManualPastePayload {
-                pasted: false,
-                active_app,
-            },
-        );
+        let _ = app.emit("ivy://manual-paste", ManualPastePayload { pasted: false, active_app });
         return;
-    }
+    };
 
     // Crucial: Wait for the user to physically release the hotkey modifier keys
     // (e.g. Alt in Alt+V) and ensure clean keyboard state before sending Ctrl+V.
@@ -3940,6 +3999,7 @@ fn paste_manual_clipboard(app: &tauri::AppHandle) {
         // Re-check right before sending keys that focus didn't move away
         if GetForegroundWindow().0 as isize != target {
             debug_log(app, "manual-paste: foreground window changed before keystroke");
+            return_clipboard(paste);
             position_capsule_window(app);
             bridge_capsule_show(app, true);
             let _ = app.emit(
@@ -3958,26 +4018,7 @@ fn paste_manual_clipboard(app: &tauri::AppHandle) {
     if sent {
         *LAST_PASTE.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
 
-        // Restore the user's real clipboard on a background thread after a generous margin,
-        // but ONLY if the clipboard still contains Ivy's transcript. If the user or another
-        // app copied something new in the meantime, do not overwrite it.
-        let app_handle = app.clone();
-        let expected_text = text;
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(800));
-            if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                if let Ok(curr) = clipboard.get_text() {
-                    if curr == expected_text {
-                        drop(clipboard);
-                        previous_clipboard.restore();
-                        debug_log(&app_handle, "manual-paste: restored the real clipboard");
-                        return;
-                    }
-                }
-            }
-            debug_log(&app_handle, "manual-paste: clipboard was modified or unavailable, skipped restore");
-        });
-    } else {
+        return_clipboard_soon(paste);
     }
 
     debug_log(app, &format!("manual-paste: sent Ctrl+V to target {target} ({sent})"));
