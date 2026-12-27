@@ -86,7 +86,9 @@ jobs:
         uses: jakoch/install-vulkan-sdk-action@37effcfa045411f8bfbbda26df2fd1b3bf3436fa # v1
         with:
           vulkan_version: latest
-          cache: true
+          # Not from the cache: only the SDK's own installer puts vulkan-1.dll into System32. The tests need it to start,
+          # and this machine has no graphics driver that would bring it.
+          cache: false
 
       # .cargo/config.toml builds llama.cpp with Ninja, which needs the MSVC
       # compiler environment (cl.exe/link.exe on PATH) like a local dev shell.
