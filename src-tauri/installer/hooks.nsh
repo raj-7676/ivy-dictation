@@ -19,7 +19,8 @@
   IfFileExists "$EXEDIR\${NAME}" 0 ivy_done_${ID}
     CopyFiles /SILENT "$EXEDIR\${NAME}" $R0 ${KB}
     DetailPrint "Checking ${NAME}..."
-    nsExec::ExecToStack `powershell.exe -NoProfile -NonInteractive -Command "[Console]::Write((Get-FileHash -Algorithm SHA256 -LiteralPath '$R0').Hash)"`
+    ; With its full path: by name alone Windows would first look for it next to the setup file, in Downloads.
+    nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "[Console]::Write((Get-FileHash -Algorithm SHA256 -LiteralPath '$R0').Hash)"`
     Pop $R1
     Pop $R2
     StrCmp $R2 "${SHA}" ivy_done_${ID}
@@ -52,8 +53,13 @@
 
 !macro NSIS_HOOK_POSTINSTALL
   !insertmacro IvyVcRuntime
+  ; From scripts/package-installer.mjs, like the runtime above.
+  File "/oname=$INSTDIR\THIRD-PARTY-LICENSES.txt" "$%IVY_LICENSES%"
   ; Also where Ivy downloads the model to (lib.rs models_dir: the install folder's models\).
   CreateDirectory "$INSTDIR\models\ivy-lite"
+  ; The helper model (THIRD_PARTY_NOTICES.md) comes with setup: 207 MB, too little for a download of its own, and an update then
+  ; brings it along without Ivy going online for it.
+  File "/oname=$INSTDIR\models\ivy-lite\ivy-helper-Q4_K_M.gguf" "$%IVY_HELPER_MODEL%"
   !insertmacro IvyModelFile 1 "mmproj-ivy-lite-f16.gguf" 641774016 626733 "07ED1CC9C96C19ABA84354B9135C69332747A98D50363A321BF1418AECECFC00"
   !insertmacro IvyModelFile 2 "ivy-lite-Q8_0.gguf" 1834422208 1791428 "DA50C4DCFC9BB36BAECA3A5DEDB742988DBE1058AB282DBB62D8A31BE27795ED"
   ; GPU or CPU is chosen in the app's setup wizard (and Settings), not here.
@@ -62,10 +68,12 @@
 ; The model files were copied in by setup or downloaded by Ivy, so Tauri's uninstaller doesn't know about them.
 ; Also the pieces of an unfinished download (*.part, *.pieces), and 0.2.4's (*.parts folders).
 !macro NSIS_HOOK_PREUNINSTALL
+  Delete "$INSTDIR\THIRD-PARTY-LICENSES.txt"
   ; An upgrade (installer.nsi runs this uninstaller with /UPDATE) keeps the model.
   StrCmp $UpdateMode 1 ivy_keep_model
   Delete "$INSTDIR\models\ivy-lite\ivy-lite-Q8_0.gguf"
   Delete "$INSTDIR\models\ivy-lite\mmproj-ivy-lite-f16.gguf"
+  Delete "$INSTDIR\models\ivy-lite\ivy-helper-Q4_K_M.gguf"
   Delete "$INSTDIR\models\ivy-lite\*.part"
   Delete "$INSTDIR\models\ivy-lite\*.pieces"
   RMDir /r "$INSTDIR\models\ivy-lite\ivy-lite-Q8_0.gguf.parts"
@@ -74,6 +82,7 @@
   Delete "$INSTDIR\models\ivy-rewrite\ivy-rewrite-Q4_K_M.gguf"
   Delete "$INSTDIR\models\ivy-rewrite\*.part"
   Delete "$INSTDIR\models\ivy-rewrite\*.pieces"
+  Delete "$INSTDIR\models\ivy-rewrite\*.state"
   RMDir "$INSTDIR\models\ivy-rewrite"
   RMDir "$INSTDIR\models"
   ivy_keep_model:

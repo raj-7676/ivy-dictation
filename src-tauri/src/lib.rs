@@ -9,7 +9,9 @@ use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 mod audio;
+mod helper;
 mod model;
+mod own_words;
 mod rulebooks;
 pub(crate) mod gpu_monitor;
 mod modifier_hotkey;
@@ -18,10 +20,11 @@ mod update;
 pub mod lite;
 pub mod live;
 mod rewrite;
+mod pc_test;
+mod pretend;
 
-use windows::Win32::Foundation::{CloseHandle, MAX_PATH};
-use windows::Win32::System::ProcessStatus::GetModuleBaseNameW;
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId,
 };
@@ -61,7 +64,8 @@ fn is_dictation_cancelled(id: u64) -> bool {
     CANCELLED_IDS.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
 }
 
-// Rate limiting and concurrency guards across Tauri IPC endpoints
+// Rate limiting and concurrency guards across Tauri IPC endpoints. A command that can take a while is `command(async)`: a
+// plain one runs on the window's own thread, and the whole window stands still until it is done.
 static LAST_SETTINGS_SAVE: AtomicU64 = AtomicU64::new(0);
 static LAST_PASTE_TIMESTAMP: AtomicU64 = AtomicU64::new(0);
 static RETRYING: AtomicBool = AtomicBool::new(false);
@@ -99,33 +103,105 @@ static PENDING: Mutex<Option<PendingDictation>> = Mutex::new(None);
 /// The dictation being read while the speaker talks (live.rs), by dictation id. CPU and GPU mode.
 static LIVE: Mutex<Option<(u64, live::LiveSession)>> = Mutex::new(None);
 
-/// Starts reading this dictation while it's recorded, on the CPU or GPU as `should_use_gpu` says.
+/// Starts reading this dictation while it's recorded, on the CPU or GPU as `speech_on_card` says.
 /// IVY_LIVE=0 turns it off.
 fn start_live(app: &tauri::AppHandle, id: u64, tap: audio::LiveTap) {
     if std::env::var("IVY_LIVE").is_ok_and(|v| v == "0") {
         return;
     }
-    let cpu = !should_use_gpu(app);
-    let models = models_dir(app);
-    let dictionary = load_settings(app).personal_dictionary;
+    let told = load_settings(app).words_to_hear().cloned().collect();
     let app = app.clone();
-    std::thread::spawn(move || match lite::engine(&models, cpu) {
+    std::thread::spawn(move || match engine_now(&app) {
         Ok(engine) => {
-            let session = live::LiveSession::start(engine, dictionary, Box::new(move || tap.snapshot()));
-            let old = LIVE.lock().unwrap_or_else(|e| e.into_inner()).replace((id, session));
+            let session = live::LiveSession::start(engine, told, Box::new(move || tap.snapshot()));
+            let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+            // Finished or cancelled while the model was still loading: nobody comes for the session any more, and as long as it
+            // is there, the model stays in memory.
+            let recording = PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|p| p.id == id);
+            let old = if recording { live.replace((id, session)) } else { Some((id, session)) };
+            drop(live);
             drop(old);
         }
         Err(e) => debug_log(&app, &format!("live reading not started: {e}")),
     });
 }
 
-/// This dictation's live session, if one is running for it (any other one is stopped).
-fn take_live(id: u64) -> Option<live::LiveSession> {
-    let slot = LIVE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    match slot {
-        Some((sid, s)) if sid == id => Some(s),
-        _ => None,
+/// The engine to dictate with: the one that is loaded, also while Ivy is moving to another device (`move_model`), or else
+/// the one for the device `speech_on_card` names.
+fn engine_now(app: &tauri::AppHandle) -> Result<std::sync::Arc<lite::LiteEngine>, String> {
+    let usable = |e: &std::sync::Arc<lite::LiteEngine>| e.is_cpu_mode || !GPU_BROKEN.load(Ordering::SeqCst);
+    lite::loaded().filter(usable).map_or_else(|| load_speech(app), Ok)
+}
+
+/// Held by whoever brings a model onto a card that may have no room for both.
+static TURN: Mutex<()> = Mutex::new(());
+
+/// Loads the speech model where it belongs, or leaves it if it is there.
+fn load_speech(app: &tauri::AppHandle) -> Result<std::sync::Arc<lite::LiteEngine>, String> {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let there = lite::loaded().is_some_and(|e| !e.is_cpu_mode);
+    // `is_on_card` first: it waits for a model on its way there, which would not count as long as it is only half there.
+    if takes_turns(app) && !there && rewrite::is_on_card() && gpu_monitor::card_full_with(lite::SPEECH_MB, rewrite::BOTH_FULL) {
+        rewrite::make_way();
     }
+    rewrite::IN_TURN.store(false, Ordering::SeqCst);
+    lite::engine(&models_dir(app), !speech_on_card(app))
+}
+
+/// Somebody is speaking, or about to.
+fn is_recording() -> bool {
+    PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_some() || STARTING_DICTATION.load(Ordering::SeqCst)
+}
+
+/// Where there is no room for both models, speech leaves the card, for Grammar and Formal. Returns whether it did.
+pub(crate) fn clear_card(app: &tauri::AppHandle) -> bool {
+    if !takes_turns(app) {
+        return false;
+    }
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    // A new dictation goes first, and ends the pick.
+    if is_recording() || !lite::loaded().is_some_and(|e| !e.is_cpu_mode) || !rewrite::wants_card() || rewrite::fits_card() {
+        return false;
+    }
+    lite::make_way();
+    rewrite::IN_TURN.store(true, Ordering::SeqCst);
+    // Windows tells a moment later that the card is free.
+    let t = Instant::now();
+    while !rewrite::fits_card() && !is_recording() && t.elapsed() < std::time::Duration::from_millis(1500) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    true
+}
+
+/// `clear_card`, and speech comes back as soon as the overlay is gone. While it shows, another tone may be picked.
+fn speech_makes_way(app: &tauri::AppHandle) {
+    if !clear_card(app) {
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let shown = || app.get_webview_window("capsule").and_then(|w| w.is_visible().ok()).unwrap_or(false);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if !takes_turns(&app) || is_paused() || lite::loaded().is_some() {
+                return; // a dictation has brought it back, or it belongs somewhere else now
+            }
+            if WORKING.load(Ordering::SeqCst) == 0 && (!shown() || rewrite::idle() > std::time::Duration::from_secs(20)) {
+                break;
+            }
+        }
+        let t = Instant::now();
+        match load_speech(&app) {
+            Ok(_) => debug_log(&app, &format!("speech is back on the card after {}ms", t.elapsed().as_millis())),
+            Err(e) => debug_log(&app, &format!("speech didn't come back: {e}")),
+        }
+    });
+}
+
+/// This dictation's live session, if one is running for it. One of an earlier dictation is stopped, a later one is left alone.
+fn take_live(id: u64) -> Option<live::LiveSession> {
+    let slot = LIVE.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(sid, _)| *sid <= id);
+    slot.filter(|(sid, _)| *sid == id).map(|(_, s)| s)
 }
 // See `handle_hotkey_down` — guards the real TOCTOU window between "check
 // nothing's recording yet" and the mic actually finishing opening.
@@ -137,7 +213,7 @@ static STARTING_DICTATION: AtomicBool = AtomicBool::new(false);
 static WIZARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 // Why the dictation shortcut doesn't work, when registering it at startup failed because another app holds it. The
-// main window shows it until a shortcut is saved that registers.
+// main window shows it until the shortcut is free (`register_when_free`) or another one is saved that registers.
 static HOTKEY_PROBLEM: Mutex<Option<String>> = Mutex::new(None);
 
 // The real global shortcut registered for "paste Ivy's held-back text" (see
@@ -219,6 +295,10 @@ static LAST_PASTE: Mutex<Option<isize>> = Mutex::new(None);
 static VERSIONS: Mutex<(String, Vec<(String, String)>)> = Mutex::new((String::new(), Vec::new()));
 /// Goes up with every pick on the slider and every new dictation, so an older rewrite stops at its next word.
 static TONE_PICK: AtomicU64 = AtomicU64::new(0);
+/// The latest pick on the slider: session id and tone. Emptied by the next dictation that gets a slider (`write_ahead`).
+static LAST_PICK: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+/// Goes up when the pointer comes to rest on a tone of the slider, and when it leaves it (`aim_tone`).
+static AIM: AtomicU64 = AtomicU64::new(0);
 /// One swap at a time.
 static SWAPPING: Mutex<()> = Mutex::new(());
 
@@ -315,14 +395,12 @@ fn default_glass_opacity() -> f64 {
 fn default_glass_blur() -> f64 {
     40.0
 }
-fn default_hardware_mode() -> String {
-    "gpu".to_string()
-}
-fn default_smart_vram_eviction() -> bool {
+fn yes() -> bool {
     true
 }
-fn default_vram_eviction_threshold() -> u32 {
-    80
+
+fn default_hardware_mode() -> String {
+    "auto".to_string()
 }
 fn default_launch_at_startup() -> bool {
     true
@@ -367,10 +445,10 @@ struct SettingsConfig {
     glass_blur: f64,
     #[serde(default = "default_hardware_mode")]
     hardware_mode: String,
-    #[serde(default = "default_smart_vram_eviction")]
-    smart_vram_eviction: bool,
-    #[serde(default = "default_vram_eviction_threshold")]
-    vram_eviction_threshold: u32,
+    /// The slider after each paste. Whoever only wants speech to text turns it off, and its model stays out of memory (Yash,
+    /// 2026-12-27).
+    #[serde(default = "yes")]
+    grammar_and_formal: bool,
     #[serde(default = "default_launch_at_startup")]
     launch_at_startup: bool,
     #[serde(default = "default_manual_paste_hotkey")]
@@ -379,76 +457,18 @@ struct SettingsConfig {
     onboarding_completed: bool,
     /// Say a trigger on its own ("my email") and Ivy types the saved text instead.
     #[serde(default)]
-    snippets: Vec<Snippet>,
+    snippets: Vec<own_words::Snippet>,
     /// How long history (transcripts and recordings) is kept: 1 to 7 days, picked in History. 1 = 24 hours.
     #[serde(default = "default_history_days")]
     history_days: u32,
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-struct Snippet {
-    trigger: String,
-    text: String,
-}
-
-/// Lowercase words only, so "My email." and "my email" match.
-fn snippet_key(s: &str) -> String {
-    s.to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Swaps each trigger for its saved text anywhere in the dictation (Yash, 2026-10-07: "send it to my
-/// mail" must work). Whole words only, case and punctuation ignored; the UI asks for triggers nobody
-/// says by accident. A dictation that is only the trigger becomes exactly the saved text.
-fn apply_snippets(text: &str, snippets: &[Snippet]) -> String {
-    let said = snippet_key(text);
-    if let Some(s) = snippets.iter().find(|s| !said.is_empty() && snippet_key(&s.trigger) == said) {
-        return s.text.clone();
+impl SettingsConfig {
+    /// What the speech model is told to listen for: the dictionary, and what is said for a snippet. Without the triggers it
+    /// wrote "Zain off" for "sign off", and no snippet came (2026-12-27).
+    fn words_to_hear(&self) -> impl Iterator<Item = &String> {
+        self.personal_dictionary.iter().chain(self.snippets.iter().map(|s| &s.trigger))
     }
-    // Longest trigger first, so "my email address" wins over "my email".
-    let mut triggers: Vec<(Vec<String>, &str)> = snippets
-        .iter()
-        .map(|s| (snippet_key(&s.trigger).split_whitespace().map(String::from).collect::<Vec<_>>(), s.text.as_str()))
-        .filter(|(words, _)| !words.is_empty())
-        .collect();
-    triggers.sort_by_key(|(words, _)| std::cmp::Reverse(words.len()));
-    // Byte spans of the words, using snippet_key's idea of a word (a run of letters/digits).
-    let mut words: Vec<(usize, usize)> = Vec::new();
-    let mut start = None;
-    for (i, c) in text.char_indices() {
-        if c.is_alphanumeric() {
-            start.get_or_insert(i);
-        } else if let Some(s) = start.take() {
-            words.push((s, i));
-        }
-    }
-    if let Some(s) = start {
-        words.push((s, text.len()));
-    }
-    let mut out = String::with_capacity(text.len());
-    let (mut copied, mut i) = (0, 0);
-    while i < words.len() {
-        let hit = triggers.iter().find(|(tw, _)| {
-            i + tw.len() <= words.len() && tw.iter().zip(&words[i..]).all(|(t, &(a, b))| text[a..b].to_lowercase() == *t)
-        });
-        match hit {
-            Some((tw, body)) => {
-                out.push_str(&text[copied..words[i].0]);
-                out.push_str(body);
-                copied = words[i + tw.len() - 1].1;
-                i += tw.len();
-            }
-            None => i += 1,
-        }
-    }
-    out.push_str(&text[copied..]);
-    out
 }
 
 impl Default for SettingsConfig {
@@ -464,8 +484,7 @@ impl Default for SettingsConfig {
             glass_opacity: default_glass_opacity(),
             glass_blur: default_glass_blur(),
             hardware_mode: default_hardware_mode(),
-            smart_vram_eviction: default_smart_vram_eviction(),
-            vram_eviction_threshold: default_vram_eviction_threshold(),
+            grammar_and_formal: true,
             launch_at_startup: default_launch_at_startup(),
             manual_paste_hotkey: default_manual_paste_hotkey(),
             onboarding_completed: default_onboarding_completed(),
@@ -499,9 +518,7 @@ struct DictationSession {
     // audio itself is always inspectable — never just a claimed transcript.
     #[serde(default)]
     audio_path: String,
-    // Short auto-generated title, filled in by a background thread after
-    // the dictation has already pasted — see `spawn_title_generation`.
-    // Absent until that thread finishes; the UI falls back to `preview`.
+    // Its first words (`heuristic_title`). Absent for a short one; the UI falls back to `preview`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     title: Option<String>,
 }
@@ -539,7 +556,7 @@ fn stats_path(app: &tauri::AppHandle) -> std::path::PathBuf {
 /// Stores aggregate counters and activity history ONLY.
 /// NEVER stores speech transcripts, audio files, or any raw spoken text.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct UserStats {
     pub total_words: u64,
     pub words_per_minute: u32,
@@ -582,14 +599,15 @@ impl UserStats {
             self.words_per_minute = computed.clamp(40, 350);
         }
 
-        let today_date = chrono::Local::now().date_naive();
-        let today_str = today_date.format("%Y-%m-%d").to_string();
+        const DAY: &[time::format_description::BorrowedFormatItem] = time::macros::format_description!("[year]-[month]-[day]");
+        let Some(today_date) = local(now_ms() as i64).map(|t| t.date()) else { return };
+        let today_str = today_date.format(DAY).unwrap_or_default();
         *self.daily_words.entry(today_str.clone()).or_insert(0) += words;
 
         if self.last_active_date.is_empty() {
             self.day_streak = 1;
-        } else if let Ok(last_date) = chrono::NaiveDate::parse_from_str(&self.last_active_date, "%Y-%m-%d") {
-            let diff = (today_date - last_date).num_days();
+        } else if let Ok(last_date) = time::Date::parse(&self.last_active_date, DAY) {
+            let diff = (today_date - last_date).whole_days();
             if diff == 1 {
                 self.day_streak += 1;
             } else if diff > 1 {
@@ -606,21 +624,45 @@ impl UserStats {
 static STATS_LOCK: Mutex<()> = Mutex::new(());
 
 fn load_user_stats(app: &tauri::AppHandle) -> UserStats {
-    let path = stats_path(app);
-    if let Ok(data) = fs::read_to_string(&path) {
-        if let Ok(stats) = serde_json::from_str::<UserStats>(&data) {
-            return stats;
+    load_json(&stats_path(app))
+}
+
+/// Some editors put a mark in front of the text.
+fn parse_json<T: serde::de::DeserializeOwned>(json: &[u8]) -> serde_json::Result<T> {
+    serde_json::from_slice(json.strip_prefix(b"\xef\xbb\xbf").unwrap_or(json))
+}
+
+/// What `save_json` wrote, or the default if there is nothing or it is damaged. A virus scanner or a backup may hold the file for a
+/// moment: taken as empty then, the next save would delete everything in it.
+fn load_json<T: serde::de::DeserializeOwned + Default>(path: &std::path::Path) -> T {
+    for _ in 0..20 {
+        match fs::read(path) {
+            Ok(json) => return parse_json(&json).unwrap_or_default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
         }
     }
-    let default_stats = UserStats::default();
-    let _ = save_user_stats_atomic(app, &default_stats);
-    default_stats
+    T::default()
+}
+
+/// At start: settings and statistics that are damaged (a power cut, a failing drive) are put aside. The next save would write over
+/// them, and with them over the dictionary, the snippets and years of counting. Not the history: what was said is never kept
+/// longer than the user wants.
+fn put_damaged_aside(app: &tauri::AppHandle) {
+    fn check<T: serde::de::DeserializeOwned>(path: std::path::PathBuf) {
+        if fs::read(&path).is_ok_and(|json| parse_json::<T>(&json).is_err()) {
+            log::error!("Ivy: {} is damaged, so it starts anew. The old one is kept beside it", path.display());
+            let _ = fs::rename(&path, path.with_extension("damaged.json"));
+        }
+    }
+    check::<SettingsConfig>(settings_path(app));
+    check::<UserStats>(stats_path(app));
 }
 
 /// `fs::rename(tmp, path)` for the write-then-rename saves below. Inside the Store package Windows redirects
 /// AppData writes, and renaming across that redirection fails with ERROR_NOT_SAME_DEVICE (os error 17): every
 /// save failed and left a *.tmp behind (Store test, 2026-10-18). There it copies over the target instead.
-fn replace_file(tmp: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(tmp: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
     match fs::rename(tmp, path) {
         Err(e) if e.raw_os_error() == Some(17) => {
             // ponytail: a copy isn't atomic like a rename; only the Store build's redirected AppData gets here.
@@ -631,12 +673,23 @@ fn replace_file(tmp: &std::path::Path, path: &std::path::Path) -> std::io::Resul
     }
 }
 
-fn save_user_stats_atomic(app: &tauri::AppHandle, stats: &UserStats) -> Result<(), String> {
-    let path = stats_path(app);
+/// Settings, history and stats: written aside, then put in place at once, so a crash never leaves half a file (an unreadable
+/// one counts as empty: everything in it would be gone). Safely on the drive before that, or a power cut can leave the new
+/// file's name with nothing in it.
+fn save_json(path: &std::path::Path, what: &(impl Serialize + ?Sized)) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
-    let json = serde_json::to_string_pretty(stats).map_err(|e| e.to_string())?;
-    fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    replace_file(&tmp, &path).map_err(|e| e.to_string())
+    let write = || -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(what)?)?;
+        f.sync_all()?;
+        drop(f);
+        replace_file(&tmp, path)
+    };
+    write().map_err(|e| e.to_string())
+}
+
+fn save_user_stats_atomic(app: &tauri::AppHandle, stats: &UserStats) -> Result<(), String> {
+    save_json(&stats_path(app), stats)
 }
 
 // Privacy retention: recordings and transcripts are deleted after 24 hours by default, or after up to
@@ -796,7 +849,7 @@ fn purge_old_history(app: &tauri::AppHandle) {
     let before = sessions.len();
     for s in &sessions {
         if s.created_at != 0 && (now - s.created_at) / 1000 > retention && path_within_audio_dir(app, &s.audio_path) {
-            let _ = fs::remove_file(&s.audio_path);
+            wipe_file(s.audio_path.as_ref());
         }
     }
     sessions.retain(|s| s.created_at == 0 || (now - s.created_at) / 1000 <= retention);
@@ -804,7 +857,7 @@ fn purge_old_history(app: &tauri::AppHandle) {
     if let Ok(entries) = fs::read_dir(audio_dir(app)) {
         for entry in entries.flatten() {
             let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok())
-                .map_or(false, |age| age.as_secs() as i64 > retention);
+                .is_some_and(|age| age.as_secs() as i64 > retention);
             if old {
                 wipe_file(&entry.path());
             }
@@ -862,10 +915,6 @@ fn models_dir(app: &tauri::AppHandle) -> std::path::PathBuf {
             if beside.exists() {
                 return beside;
             }
-            let in_sub = parent.join("IVY_Transcriber").join("src-tauri").join("models");
-            if in_sub.exists() {
-                return in_sub;
-            }
         }
     }
     // The source tree is only a fallback for dev builds: a release exe must never load a model from a
@@ -876,16 +925,20 @@ fn models_dir(app: &tauri::AppHandle) -> std::path::PathBuf {
     app.path().resource_dir().unwrap_or_default().join("models")
 }
 
+/// A moment (ms since 1970) as the clock on this PC showed it, summer time included.
+fn local(epoch_ms: i64) -> Option<time::OffsetDateTime> {
+    let t = time::OffsetDateTime::from_unix_timestamp_nanos(epoch_ms as i128 * 1_000_000).ok()?;
+    Some(t.to_offset(time::UtcOffset::local_offset_at(t).ok()?))
+}
+
 fn format_timestamp(epoch_ms: i64) -> String {
-    use chrono::{Local, TimeZone};
-    let Some(dt) = Local.timestamp_millis_opt(epoch_ms).single() else {
-        return String::new();
-    };
-    let today = Local::now().date_naive();
-    if dt.date_naive() == today {
-        format!("Today, {}", dt.format("%-I:%M %p"))
+    use time::macros::format_description;
+    let Some(t) = local(epoch_ms) else { return String::new() };
+    let clock = t.format(format_description!("[hour repr:12 padding:none]:[minute] [period]")).unwrap_or_default();
+    if local(now_ms() as i64).is_some_and(|now| now.date() == t.date()) {
+        format!("Today, {clock}")
     } else {
-        format!("{}", dt.format("%b %-d, %-I:%M %p"))
+        format!("{}, {clock}", t.format(format_description!("[month repr:short] [day padding:none]")).unwrap_or_default())
     }
 }
 
@@ -913,18 +966,20 @@ fn format_duration(seconds: f64) -> String {
 }
 
 fn load_settings(app: &tauri::AppHandle) -> SettingsConfig {
-    // GPU or CPU is chosen in the setup wizard; the installer no longer asks (Yash, 2026-10-07).
-    fs::read_to_string(settings_path(app))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let mut s: SettingsConfig = load_json(&settings_path(app));
+    // Until 0.4.0 "gpu" was what everyone had who never chose. It meant what "auto" does now, before Ivy could measure. With any
+    // other value that this Ivy doesn't know, no setting could be saved any more (`validate_settings`).
+    if !HARDWARE_MODES.contains(&s.hardware_mode.as_str()) {
+        s.hardware_mode = default_hardware_mode();
+    }
+    s.glass_opacity = s.glass_opacity.clamp(0.0, 100.0);
+    s.glass_blur = s.glass_blur.clamp(0.0, 100.0);
+    lite::BIG_DICTIONARY.store(s.words_to_hear().map(String::len).sum::<usize>() > 1500, Ordering::Relaxed);
+    s
 }
 
 fn load_history(app: &tauri::AppHandle) -> Vec<DictationSession> {
-    fs::read_to_string(history_path(app))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    load_json(&history_path(app))
 }
 
 // Serializes every history read-modify-write so two overlapping dictations
@@ -932,16 +987,9 @@ fn load_history(app: &tauri::AppHandle) -> Vec<DictationSession> {
 // change to the other ("last writer wins" on a plain concurrent `fs::write`).
 static HISTORY_LOCK: Mutex<()> = Mutex::new(());
 
-// Writes via a temp file + rename so a crash or power loss mid-write can
-// never leave `history.json` truncated/corrupt — `fs::write` alone
-// overwrites in place, and `load_history` treats any parse failure as "no
-// history at all" (silently losing everything the user ever dictated).
 fn write_history_atomic(app: &tauri::AppHandle, sessions: &[DictationSession]) {
-    let Ok(json) = serde_json::to_string_pretty(sessions) else { return };
-    let path = history_path(app);
-    let tmp = path.with_extension("json.tmp");
-    if fs::write(&tmp, &json).is_ok() {
-        let _ = replace_file(&tmp, &path);
+    if let Err(e) = save_json(&history_path(app), sessions) {
+        log::error!("Ivy: couldn't save the history: {e}");
     }
 }
 
@@ -1009,17 +1057,18 @@ fn exe_name_for_pid(pid: u32) -> String {
     if pid == 0 {
         return String::new();
     }
+    // The smallest right that names a program. It also works for one that runs as administrator, and nothing that guards a game
+    // against cheats minds it, as it may with the right to read another program's memory.
     unsafe {
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, pid) else {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return String::new();
         };
-        let mut buf = [0u16; MAX_PATH as usize];
-        let len = GetModuleBaseNameW(handle, None, &mut buf);
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let named = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len);
         let _ = CloseHandle(handle);
-        if len == 0 {
-            return String::new();
-        }
-        String::from_utf16_lossy(&buf[..len as usize])
+        let path = String::from_utf16_lossy(&buf[..if named.is_ok() { len as usize } else { 0 }]);
+        path.rsplit('\\').next().unwrap_or_default().to_string()
     }
 }
 
@@ -1127,7 +1176,7 @@ fn has_text_focus(hwnd: isize) -> bool {
                 || el
                     .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                     .and_then(|v| v.CurrentIsReadOnly())
-                    .map_or(false, |read_only| !read_only.as_bool())
+                    .is_ok_and(|read_only| !read_only.as_bool())
             {
                 return true;
             }
@@ -1219,15 +1268,58 @@ fn code_for_digit(c: char) -> Option<Code> {
 /// one or freeing it up in whatever app/OS feature is holding it.
 fn describe_register_failure(spec: &str, e: impl std::fmt::Display) -> String {
     let msg = e.to_string();
-    let (taken, spec) = (msg.to_lowercase().contains("already registered"), spec.to_string());
-    if taken {
-        let owner = "on this PC (another app or a Windows shortcut)";
-        format!(
-            "\"{spec}\" is already bound to something else {owner}. Pick a different key, or free this one up in that app's settings first."
-        )
+    if msg.to_lowercase().contains("already registered") {
+        format!("Another app is using {spec}. Choose a different shortcut, or turn it off in that app.")
     } else {
         format!("Ivy couldn't register \"{spec}\" as a hotkey ({msg}). Try a different key.")
     }
+}
+
+/// Registers the shortcut, unless Ivy has it already. Windows refuses that too, and it looked as if another app had it.
+fn register_shortcut(app: &tauri::AppHandle, shortcut: Shortcut) -> Result<(), tauri_plugin_global_shortcut::Error> {
+    if app.global_shortcut().is_registered(shortcut) { Ok(()) } else { app.global_shortcut().register(shortcut) }
+}
+
+/// Another app holds this shortcut: Ivy takes it as soon as it is free, for as long as it is `wanted`.
+fn register_when_free(app: &tauri::AppHandle, shortcut: Shortcut, wanted: impl Fn() -> bool + Send + 'static, then: impl FnOnce(&tauri::AppHandle) + Send + 'static) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        while wanted() {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            // A pause leaves the keys to other apps.
+            if wanted() && !is_paused() && register_shortcut(&app, shortcut).is_ok() {
+                return then(&app);
+            }
+        }
+    });
+}
+
+/// Takes the dictation shortcut. Another app may hold it: the main window says so, and Ivy takes it as soon as it is free.
+fn take_shortcut(app: &tauri::AppHandle, spec: &str, shortcut: Shortcut) {
+    let taken = |app: &tauri::AppHandle| {
+        if HOTKEY_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+            let _ = app.emit("ivy://hotkey-problem", ());
+        }
+    };
+    let Err(e) = register_shortcut(app, shortcut) else { return taken(app) };
+    log::error!("Ivy: {spec} didn't register ({e}), something else on this PC already has it.");
+    let problem = describe_register_failure(spec, e);
+    let known = HOTKEY_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()).replace(problem).is_some();
+    let _ = app.emit("ivy://hotkey-problem", ());
+    if known {
+        return; // somebody waits for it already
+    }
+    let spec = spec.to_string();
+    let wanted = || HOTKEY_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    register_when_free(app, shortcut, wanted, move |app| {
+        taken(app);
+        debug_log(app, &format!("{spec} is free now, Ivy has it"));
+        // Another shortcut was being saved in that very moment.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if load_settings(app).hotkey != spec {
+            let _ = app.global_shortcut().unregister(shortcut);
+        }
+    });
 }
 
 /// Turns a hotkey string like the Settings screen's free-form capture
@@ -1306,9 +1398,7 @@ fn apply_hotkey_binding(
         return Ok(());
     }
     let new_shortcut = parse_hotkey(new_spec).ok_or_else(|| format!("Couldn't understand the shortcut \"{new_spec}\""))?;
-    app.global_shortcut()
-        .register(new_shortcut)
-        .map_err(|e| describe_register_failure(new_spec, e))?;
+    register_shortcut(app, new_shortcut).map_err(|e| describe_register_failure(new_spec, e))?;
     if let Some(old) = parse_hotkey(old_spec) {
         let _ = app.global_shortcut().unregister(old);
     }
@@ -1358,6 +1448,9 @@ fn quote_autostart_entry(app: &tauri::AppHandle) {
     }
 }
 
+/// "auto": nothing chosen, so Ivy goes by what it measured (`choice`).
+const HARDWARE_MODES: [&str; 4] = ["auto", "both", "cpu", "card"];
+
 /// The only dictation keys Ivy offers (Yash, 2026-10-06). Held-back paste (Alt + V) is fixed. There is no undo
 /// key: Ctrl+Z in the app itself does the same (Yash removed Alt + B, 2026-10-07).
 const DICTATION_KEYS: [&str; 2] = ["Alt + Space", modifier_hotkey::SPEC];
@@ -1369,15 +1462,8 @@ fn validate_settings(s: &SettingsConfig) -> Result<(), String> {
     if s.hotkey.len() > 64 || s.manual_paste_hotkey.len() > 64 {
         return Err("hotkey string exceeds maximum allowable length (64 chars)".into());
     }
-    // Only "gpu"/"cpu" are real — `HardwareMode` on the frontend only ever
-    // offers those two, and `should_use_gpu`/`get_hardware_status` only
-    // ever check for "gpu" (anything else, "auto" included, already behaved
-    // exactly like "cpu"). Accepting "auto" here without any actual
-    // auto-detection logic behind it was a mode nothing could ever
-    // knowingly choose and nothing ever implemented.
-    let valid_modes = ["gpu", "cpu"];
-    if !valid_modes.contains(&s.hardware_mode.as_str()) {
-        return Err("invalid hardware mode: must be gpu or cpu".into());
+    if !HARDWARE_MODES.contains(&s.hardware_mode.as_str()) {
+        return Err("invalid hardware mode: must be auto, both, cpu or card".into());
     }
     if !(0.0..=100.0).contains(&s.glass_opacity) {
         return Err("glass opacity must be between 0.0 and 100.0".into());
@@ -1385,13 +1471,10 @@ fn validate_settings(s: &SettingsConfig) -> Result<(), String> {
     if !(0.0..=100.0).contains(&s.glass_blur) {
         return Err("glass blur must be between 0.0 and 100.0".into());
     }
-    if !(10..=100).contains(&s.vram_eviction_threshold) {
-        return Err("vram eviction threshold must be between 10 and 100".into());
-    }
     if s.selected_mic.len() > 256 {
         return Err("selected microphone identifier too long".into());
     }
-    if s.snippets.len() > 200 || s.snippets.iter().any(|x| x.trigger.chars().count() > 80 || x.text.chars().count() > 5000 || snippet_key(&x.trigger).is_empty()) {
+    if s.snippets.len() > 200 || s.snippets.iter().any(|x| x.trigger.chars().count() > 80 || x.text.chars().count() > 5000 || own_words::snippet_key(&x.trigger).is_empty()) {
         return Err("A snippet needs a trigger (up to 80 characters) and text up to 5,000 characters; 200 at most.".into());
     }
     if s.personal_dictionary.len() > 5000 {
@@ -1409,11 +1492,7 @@ fn validate_settings(s: &SettingsConfig) -> Result<(), String> {
 }
 
 fn write_settings_atomic(app: &tauri::AppHandle, settings: &SettingsConfig) -> Result<(), String> {
-    let path = settings_path(app);
-    let tmp = path.with_extension("tmp");
-    let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    replace_file(&tmp, &path).map_err(|e| e.to_string())
+    save_json(&settings_path(app), settings)
 }
 
 #[tauri::command]
@@ -1449,12 +1528,14 @@ fn save_settings(app: tauri::AppHandle, settings: SettingsConfig) -> Result<(), 
     debug_log(&app, &format!("settings saved: hardware={}", settings.hardware_mode));
     // A shorter history time applies at once, not at the next hourly clean-up.
     if settings.history_days != old_settings.history_days {
-        purge_old_history(&app);
+        let app = app.clone();
+        std::thread::spawn(move || purge_old_history(&app));
     }
-    // GPU <-> CPU: load the model in the new place now, so the next dictation isn't the slow first one.
-    if settings.hardware_mode != old_settings.hardware_mode {
-        unload_models();
-        prewarm(&app);
+    // Load the model in the new place now, so the next dictation isn't the slow first one.
+    if settings.grammar_and_formal && !old_settings.grammar_and_formal {
+        test_pc(&app, false); // times what isn't known yet, then goes where that says
+    } else if settings.hardware_mode != old_settings.hardware_mode || settings.grammar_and_formal != old_settings.grammar_and_formal {
+        move_model(&app);
     }
     // Long-lived windows (the capsule) are created once at startup and
     // never poll for settings changes on their own.
@@ -1464,12 +1545,10 @@ fn save_settings(app: tauri::AppHandle, settings: SettingsConfig) -> Result<(), 
 
 #[tauri::command]
 fn get_history(app: tauri::AppHandle) -> Vec<DictationSession> {
-    #[allow(unused_mut)]
-    let mut sessions = load_history(&app);
-    sessions
+    load_history(&app)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_history_entry(app: tauri::AppHandle, id: String) -> Result<(), String> {
     if !is_valid_session_id(&id) {
         return Err("invalid session id format".into());
@@ -1478,7 +1557,7 @@ fn delete_history_entry(app: tauri::AppHandle, id: String) -> Result<(), String>
     let mut sessions = load_history(&app);
     if let Some(s) = sessions.iter().find(|s| s.id == id) {
         if path_within_audio_dir(&app, &s.audio_path) {
-            let _ = fs::remove_file(&s.audio_path);
+            wipe_file(s.audio_path.as_ref());
         }
     }
     sessions.retain(|s| s.id != id);
@@ -1489,7 +1568,7 @@ fn delete_history_entry(app: tauri::AppHandle, id: String) -> Result<(), String>
 
 // Manual, explicit, user-triggered — sensitive voice recordings and transcripts
 // are deleted immediately. Decoupled lifetime progress and stats are PRESERVED in stats.json.
-#[tauri::command]
+#[tauri::command(async)]
 fn clear_all_history(app: tauri::AppHandle) -> Result<(), String> {
     let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Every file in the recordings folder, listed in history or not, overwritten with zeros, then deleted.
@@ -1499,8 +1578,9 @@ fn clear_all_history(app: tauri::AppHandle) -> Result<(), String> {
         }
     }
     // The transcripts: the old history file is overwritten in place before it's replaced.
-    wipe_file(&history_path(&app));
-    let _ = fs::remove_file(history_path(&app).with_extension("json.tmp"));
+    for left in ["json", "tmp", "json.tmp"] {
+        wipe_file(&history_path(&app).with_extension(left)); // the last one: from a crash before 0.4.1
+    }
     write_history_atomic(&app, &[]);
     // The copy held in memory for Alt + V, the slider's versions, and the record of the last paste.
     *VERSIONS.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
@@ -1514,12 +1594,13 @@ fn clear_all_history(app: tauri::AppHandle) -> Result<(), String> {
 /// Overwrites a file with zeros, then deletes it. (On an SSD the drive itself may still keep old blocks
 /// until it reuses them; no app can force that.)
 fn wipe_file(path: &std::path::Path) {
-    if let Ok(meta) = fs::metadata(path) {
-        if meta.is_file() {
-            let _ = fs::write(path, vec![0u8; meta.len() as usize]);
-            let _ = fs::remove_file(path);
-        }
+    use std::io::Read;
+    // In place: a file that is emptied first may get another part of the drive for its zeros.
+    if let Ok(mut f) = fs::OpenOptions::new().write(true).open(path) {
+        let len = f.metadata().map_or(0, |m| m.len());
+        let _ = std::io::copy(&mut std::io::repeat(0).take(len), &mut f).and_then(|_| f.sync_all());
     }
+    let _ = fs::remove_file(path);
 }
 
 /// Returns the user's lifetime progress, streak, and daily activity.
@@ -1590,33 +1671,60 @@ struct DictationComplete {
 /// (`watch_graphics_driver`).
 static GPU_BROKEN: AtomicBool = AtomicBool::new(false);
 
-fn should_use_gpu(app: &tauri::AppHandle) -> bool {
-    let settings = load_settings(app);
-
-    if GPU_BROKEN.load(Ordering::SeqCst) {
-        return false;
+/// Where the user wants Ivy to run, or without a choice of theirs, where it is best on this PC.
+fn choice(app: &tauri::AppHandle) -> pc_test::Choice {
+    match load_settings(app).hardware_mode.as_str() {
+        "both" => pc_test::Choice::Both,
+        "cpu" => pc_test::Choice::Cpu,
+        "card" => pc_test::Choice::Card,
+        _ => pc_test::recommended(app),
     }
+}
 
-    // Real, unconditional override: a laptop running on battery (AC
-    // unplugged) always dictates on CPU, regardless of the configured
-    // GPU/CPU mode — GPU inference is the single biggest battery drain in
-    // the app, and there's no UI toggle for this because it isn't a mode
-    // choice, it's the same automatic-fallback pattern as VRAM eviction
-    // below (see `is_on_battery`).
-    if gpu_monitor::is_on_battery() {
-        return false;
+/// Why Ivy keeps off the graphics card for now, whatever is chosen. On battery the card would drain it fastest.
+fn card_is_off() -> Option<&'static str> {
+    if !lite::has_card() {
+        Some("none")
+    } else if GPU_BROKEN.load(Ordering::SeqCst) {
+        Some("broken")
+    } else if gpu_monitor::is_on_battery() {
+        Some("battery")
+    } else {
+        gpu_monitor::is_vram_evicted().then_some("busy")
     }
+}
 
-    if !settings.smart_vram_eviction {
-        return settings.hardware_mode == "gpu";
-    }
+/// Whether Grammar and Formal are there, and wanted.
+fn rewrites(app: &tauri::AppHandle) -> bool {
+    model::REWRITE.is_ready() && load_settings(app).grammar_and_formal
+}
 
-    if gpu_monitor::is_vram_evicted() {
-        log::info!("Ivy: VRAM is currently evicted (high GPU load). Falling back to CPU for dictation.");
-        return false;
-    }
+/// Whether Grammar and Formal run on the graphics card (if there is room, see rewrite.rs).
+fn rewrites_on_card(app: &tauri::AppHandle) -> bool {
+    card_is_off().is_none() && choice(app) != pc_test::Choice::Cpu
+}
 
-    settings.hardware_mode == "gpu"
+/// Milliseconds until speech has left the card (RTX 4060, 2026-12-27).
+const LEAVES_MS: u32 = 250;
+
+/// With "Graphics card", Ivy does everything there (Yash, 2026-12-27: "Both of them should run on the GPU, right?"). Where the card
+/// is too small for both models at once (under 8 GB) or too full right now, they take turns: speech is there, and makes way while
+/// Grammar or Formal is written. Not where that takes longer than on the processor (a slow drive).
+pub(crate) fn can_take_turns(app: &tauri::AppHandle) -> bool {
+    let t = pc_test::times(app).tones;
+    // While this is being measured, the old numbers don't decide whether there can be new ones.
+    let slow = !pc_test::running() && matches!((t.chip, t.card), (Some((chip, _)), Some((_, card))) if card + LEAVES_MS > chip);
+    !slow && gpu_monitor::card_total_mb() > 0
+}
+
+fn takes_turns(app: &tauri::AppHandle) -> bool {
+    speech_on_card(app) && can_take_turns(app)
+}
+
+/// Whether speech runs on the graphics card. Ivy reads and writes along while the user talks (live.rs), so a good processor
+/// is ready a few seconds after a dictation of any length, and 3 GB of the card stay free for other programs.
+fn speech_on_card(app: &tauri::AppHandle) -> bool {
+    card_is_off().is_none() && choice(app) == pc_test::Choice::Card
 }
 
 /// How long the processor may write before Ivy gives up on a dictation (16 kHz samples). Far more than any PC needs: at
@@ -1679,6 +1787,12 @@ fn display_driver_versions() -> String {
     versions.join(" ")
 }
 
+/// The driver this Ivy began with, and is connected to for as long as it runs.
+fn driver_at_start() -> &'static str {
+    static AT_START: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    AT_START.get_or_init(display_driver_versions)
+}
+
 /// When Ivy should restart itself: a minute after the graphics driver changed (its setup needs that long to settle),
 /// or once the GPU failed. Not within 10 minutes of starting for a failure, so a GPU that always fails can't make Ivy
 /// restart over and over.
@@ -1699,8 +1813,8 @@ fn restart_reason(at_start: &str, now: &str, unchanged_for: std::time::Duration,
 fn watch_graphics_driver(app: tauri::AppHandle) {
     std::thread::spawn(move || {
         let started = Instant::now();
-        let at_start = display_driver_versions();
-        let (mut now, mut changed) = (at_start.clone(), started);
+        let at_start = driver_at_start();
+        let (mut now, mut changed) = (at_start.to_string(), started);
         let mut quiet = 0;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
@@ -1709,7 +1823,7 @@ fn watch_graphics_driver(app: tauri::AppHandle) {
                 (now, changed) = (seen, Instant::now());
             }
             let failed = GPU_BROKEN.load(Ordering::SeqCst);
-            let Some(why) = restart_reason(&at_start, &now, changed.elapsed(), failed, started.elapsed()) else { continue };
+            let Some(why) = restart_reason(at_start, &now, changed.elapsed(), failed, started.elapsed()) else { continue };
             let window_open = app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(true));
             let busy = window_open
                 || is_paused()
@@ -1763,7 +1877,12 @@ fn transcribe_and_clean(
     samples: &[f32],
     live_session: Option<live::LiveSession>,
 ) -> String {
-    let prefer_gpu = should_use_gpu(app);
+    // A dictation ends on the device it began on. Changing over when the charger moved mid-sentence read the whole
+    // recording again: 12.4 s instead of 1 s (2026-12-25). `gpu_monitor::Event::Power` moves the model afterwards.
+    // It keeps the very engine it was read with: asking for "the engine" while the other one was loading waited for
+    // that and then loaded this one a second time, 8 s instead of 2 (Yash, the same day).
+    let live_session = live_session.filter(|s| s.engine().is_cpu_mode || !GPU_BROKEN.load(Ordering::SeqCst));
+    let live_engine = live_session.as_ref().map(|s| s.engine());
     // Quiet microphones: peak-normalise so soft voices reach the model at a usable level (audio::normalize_audio).
     // Both audio copies here are zeroed when this function returns (audio::Wiped).
     let normalized = audio::Wiped(audio::normalize_audio(samples));
@@ -1773,31 +1892,30 @@ fn transcribe_and_clean(
     // full audio (not the pause-squeezed copy): squeezing pauses dropped the end of long dictations (Task 6 Bug B).
     let (voiced_audio, voice) = rulebooks::hallucinations::prepare_audio(stt_samples, 16000);
     drop(audio::Wiped(voiced_audio));
-    if voice.voiced_secs < 0.25 {
+    if voice.voiced_secs < rulebooks::hallucinations::LEAST_VOICE_SECS {
         debug_log(app, &format!("no speech detected ({:.2}s voiced of {:.2}s) — nothing transcribed", voice.voiced_secs, voice.total_secs));
         return String::new();
     }
 
     let settings = load_settings(app);
-    let dictionary = settings.personal_dictionary;
+    let told: Vec<String> = settings.words_to_hear().cloned().collect();
     let t_lite = std::time::Instant::now();
-    let is_cpu_mode = !prefer_gpu;
-    let raw = match lite::engine(models, is_cpu_mode) {
+    let raw = match live_engine.map_or_else(|| engine_now(app), Ok) {
         Ok(engine) => {
+            let is_cpu_mode = engine.is_cpu_mode;
             let audio_secs = stt_samples.len() as u64 / 16_000;
             let timeout = if is_cpu_mode {
                 processor_limit(stt_samples.len())
             } else {
                 std::time::Duration::from_secs(30 + audio_secs / 2)
             };
-            // The mode can change mid-dictation (battery, GPU busy): a session on the other device is dropped.
-            let live_result = match live_session.filter(|s| s.is_cpu_mode() == is_cpu_mode) {
+            let live_result = match live_session {
                 Some(session) => match session.finish(samples, timeout) {
                     Ok((text, r)) => {
                         debug_log(app, &format!(
-                            "live: {:.1}s audio, done {}ms after release (waited {} read {} write {}); windows reused {} read at end {} restarts {}; drafts {}; draft kept {}/{} in {} passes for {} tokens{}",
+                            "live: {:.1}s audio, done {}ms after release (waited {} read {} write {}); parts written before {}, cuts moved {}; windows reused {} read at end {} restarts {}; drafts {}; draft kept {}/{} in {} passes for {} tokens{}",
                             samples.len() as f64 / 16_000.0, t_lite.elapsed().as_millis(), r.wait_ms, r.read_ms, r.write_ms,
-                            r.windows_reused, r.windows_at_end, r.restarts, r.drafts, r.accepted, r.proposed, r.passes, r.out_tokens,
+                            r.parts, r.moved_cuts, r.windows_reused, r.windows_at_end, r.restarts, r.drafts, r.accepted, r.proposed, r.passes, r.out_tokens,
                             if r.note.is_empty() { String::new() } else { format!("; note: {}", r.note) }
                         ));
                         Some(Ok(text))
@@ -1809,7 +1927,7 @@ fn transcribe_and_clean(
                 },
                 None => None,
             };
-            match live_result.unwrap_or_else(|| engine.transcribe(stt_samples, &dictionary, timeout)) {
+            match live_result.unwrap_or_else(|| engine.transcribe(stt_samples, &told, timeout)) {
                 Ok(text) => {
                     let backend = if engine.is_cpu_mode { "CPU" } else { "GPU (Vulkan)" };
                     debug_log(app, &format!("lite ok via {backend} in {}ms, {} chars", t_lite.elapsed().as_millis(), text.chars().count()));
@@ -1823,7 +1941,7 @@ fn transcribe_and_clean(
                     } else {
                         // Never freed: cleaning up on a lost GPU could crash, and Ivy restarts soon anyway.
                         std::mem::forget(engine.clone());
-                        retry_on_cpu(app, models, stt_samples, &dictionary)
+                        retry_on_cpu(app, models, stt_samples, &told)
                     }
                 }
             }
@@ -1831,7 +1949,7 @@ fn transcribe_and_clean(
         Err(e) => {
             debug_log(app, &format!("lite engine load failed: {e}"));
             log::error!("Ivy: Lite engine unavailable: {e}");
-            if is_cpu_mode { String::new() } else { retry_on_cpu(app, models, stt_samples, &dictionary) }
+            if speech_on_card(app) { retry_on_cpu(app, models, stt_samples, &told) } else { String::new() }
         }
     };
 
@@ -1841,476 +1959,7 @@ fn transcribe_and_clean(
     }
     let formatted = rulebooks::after_model(&raw);
     // Snippets go last, so formatting and the dictionary never touch the saved text.
-    apply_snippets(&apply_personal_dictionary(&formatted, &dictionary), &settings.snippets)
-}
-
-fn levenshtein(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let (n, m) = (a.len(), b.len());
-    let mut dp = vec![0usize; m + 1];
-    for (j, cell) in dp.iter_mut().enumerate() {
-        *cell = j;
-    }
-    for i in 1..=n {
-        let mut prev_diag = dp[0];
-        dp[0] = i;
-        for j in 1..=m {
-            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 };
-            let cur = (dp[j] + 1).min(dp[j - 1] + 1).min(prev_diag + cost);
-            prev_diag = dp[j];
-            dp[j] = cur;
-        }
-    }
-    dp[m]
-}
-
-/// Metaphone-inspired phonetic encoder tuned for ASR error patterns:
-/// - Preserves the first vowel (so "lattice" and "lettuce" remain distinct).
-/// - Drops unstressed/subsequent vowels.
-/// - Collapses ASR confusion pairs (e.g. 'v' and 'w', soft 'c' and 's', 'ph' and 'f').
-/// - Collapses adjacent duplicate consonants.
-fn phonetic_code(word: &str) -> String {
-    let lower: Vec<char> = word
-        .to_lowercase()
-        .chars()
-        .filter(|c| c.is_alphabetic())
-        .collect();
-    if lower.is_empty() {
-        return String::new();
-    }
-
-    let is_vowel = |c: char| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y');
-
-    let mut start_idx = 0;
-    // Silent initial pairs (kn, gn, pn, wr, ps)
-    if lower.len() >= 2 {
-        let first_two = (lower[0], lower[1]);
-        if matches!(first_two, ('k', 'n') | ('g', 'n') | ('p', 'n') | ('w', 'r') | ('p', 's')) {
-            start_idx = 1;
-        }
-    }
-
-    let mut code = String::with_capacity(lower.len());
-    let mut i = start_idx;
-    let mut first_vowel_captured = false;
-
-    while i < lower.len() {
-        let c = lower[i];
-        let next = lower.get(i + 1).copied();
-
-        if is_vowel(c) {
-            if !first_vowel_captured {
-                code.push(c.to_ascii_uppercase());
-                first_vowel_captured = true;
-            }
-            while i + 1 < lower.len() && is_vowel(lower[i + 1]) {
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-
-        match c {
-            'b' => code.push('B'),
-            'c' => {
-                if next == Some('h') {
-                    // "ch" in French loanwords (crochet, machine) and sibilants -> 'S'
-                    code.push('S');
-                    i += 1;
-                } else if next == Some('k') {
-                    code.push('K');
-                    i += 1;
-                } else if matches!(next, Some('e') | Some('i') | Some('y')) {
-                    // Soft C (lattice, city, circle) -> 'S'
-                    code.push('S');
-                } else {
-                    code.push('K');
-                }
-            }
-            'd' => {
-                if next == Some('g') {
-                    code.push('J');
-                    i += 1;
-                } else {
-                    code.push('D');
-                }
-            }
-            'f' => code.push('F'),
-            'g' => {
-                if next == Some('h') {
-                    if i == start_idx {
-                        code.push('G');
-                    }
-                    i += 1;
-                } else if matches!(next, Some('e') | Some('i') | Some('y')) {
-                    code.push('J');
-                } else {
-                    code.push('G');
-                }
-            }
-            'h' => {
-                if i == start_idx {
-                    code.push('H');
-                }
-            }
-            'j' => code.push('J'),
-            'k' => code.push('K'),
-            'l' => code.push('L'),
-            'm' => code.push('M'),
-            'n' => code.push('N'),
-            'p' => {
-                if next == Some('h') {
-                    code.push('F');
-                    i += 1;
-                } else {
-                    code.push('P');
-                }
-            }
-            'q' => code.push('K'),
-            'r' => code.push('R'),
-            's' => {
-                if next == Some('h') {
-                    code.push('S');
-                    i += 1;
-                } else {
-                    code.push('S');
-                }
-            }
-            't' => {
-                if next == Some('h') {
-                    code.push('T');
-                    i += 1;
-                } else {
-                    code.push('T');
-                }
-            }
-            // Collapse V and W: the most frequent ASR acoustic confusion pair (vendor/wender)
-            'v' | 'w' => code.push('V'),
-            'x' => {
-                code.push('K');
-                code.push('S');
-            }
-            'z' => code.push('S'),
-            _ => {}
-        }
-        i += 1;
-    }
-
-    let mut collapsed = String::with_capacity(code.len());
-    let mut prev_char = None;
-    for ch in code.chars() {
-        if Some(ch) != prev_char {
-            collapsed.push(ch);
-            prev_char = Some(ch);
-        }
-    }
-    collapsed
-}
-
-/// Matches the casing of the original word when applying a dictionary replacement:
-/// Preserves uppercase sentence starts, ALL-CAPS acronyms, and internal casing (e.g. "iPhone", "PostgreSQL").
-fn match_casing(original: &str, replacement: &str) -> String {
-    if original.is_empty() || replacement.is_empty() {
-        return replacement.to_string();
-    }
-    if replacement.chars().skip(1).any(|c| c.is_uppercase()) {
-        return replacement.to_string();
-    }
-    let is_all_upper = original.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
-    if is_all_upper && original.chars().any(|c| c.is_alphabetic()) {
-        return replacement.to_uppercase();
-    }
-    let first_orig_upper = original.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
-    if first_orig_upper {
-        let mut chars = replacement.chars();
-        if let Some(first) = chars.next() {
-            return format!("{}{}", first.to_uppercase(), chars.as_str());
-        }
-    }
-    replacement.to_string()
-}
-
-/// Safely replaces occurrences of `needle` in `haystack` case-insensitively,
-/// guarding against Unicode length expansion shifts on character boundaries.
-fn replace_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
-    let needle_lower = needle.to_lowercase();
-    let mut result = haystack.to_string();
-    let mut search_from = 0;
-    while search_from < result.len() {
-        let Some(rel_pos) = result[search_from..].to_lowercase().find(&needle_lower) else { break };
-        let pos = search_from + rel_pos;
-        let end = pos + needle.len();
-        if result.is_char_boundary(pos)
-            && result.is_char_boundary(end)
-            && result[pos..end].to_lowercase() == needle_lower
-        {
-            result.replace_range(pos..end, replacement);
-            search_from = pos + replacement.len();
-        } else {
-            let mut next = pos + 1;
-            while next < result.len() && !result.is_char_boundary(next) {
-                next += 1;
-            }
-            search_from = next;
-        }
-    }
-    result
-}
-
-/// Handles multi-word phrases and domain names in personal dictionary:
-/// - Replaces exact occurrences case-insensitively.
-/// - Corrects glued or phonetically misheard domain names (e.g. "thewender.com" -> "the vendor.com" or "thevendor.com").
-/// - Corrects multi-token phonetic variants (e.g. "the wender.com" -> "the vendor.com").
-fn apply_domain_and_phrase_corrections(text: &str, dictionary: &[String]) -> String {
-    let mut result = text.to_string();
-
-    for entry in dictionary {
-        let entry_trimmed = entry.trim();
-        if entry_trimmed.is_empty() {
-            continue;
-        }
-
-        let is_domain = entry_trimmed.contains('.');
-        let is_phrase = entry_trimmed.contains(' ');
-
-        // 1. Exact phrase / domain replace (case-insensitive)
-        if is_phrase || is_domain {
-            result = replace_insensitive(&result, entry_trimmed, entry_trimmed);
-        }
-
-        if !is_domain && !is_phrase {
-            continue;
-        }
-
-        let entry_compact: String = entry_trimmed
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .to_lowercase();
-        let p_entry = phonetic_code(&entry_compact.replace('.', " "));
-
-        // 2. Fuzzy single-token domain match (e.g. "thewender.com" matching "the vendor.com" or "thevendor.com")
-        let tokens: Vec<String> = result
-            .split_whitespace()
-            .map(|s| s.to_string())
-            .collect();
-
-        for tok in tokens {
-            let tok_clean: String = tok
-                .chars()
-                .filter(|c| c.is_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
-                .collect();
-            let tok_compact = tok_clean.to_lowercase();
-            if tok_compact.is_empty() || tok_compact == entry_trimmed.to_lowercase() {
-                continue;
-            }
-
-            let is_match = if tok_compact == entry_compact {
-                true
-            } else if is_domain && tok_compact.contains('.') && entry_compact.contains('.') {
-                let dist = levenshtein(&tok_compact, &entry_compact);
-                let p_tok = phonetic_code(&tok_compact.replace('.', " "));
-                let tok_ext = tok_compact.rsplit('.').next().unwrap_or("");
-                let entry_ext = entry_compact.rsplit('.').next().unwrap_or("");
-                let same_ext = !tok_ext.is_empty() && tok_ext == entry_ext;
-
-                (dist <= 2 && same_ext) || (p_tok == p_entry && !p_entry.is_empty() && same_ext)
-            } else {
-                false
-            };
-
-            if is_match {
-                result = replace_insensitive(&result, &tok_clean, entry_trimmed);
-            }
-        }
-
-        // 3. Fuzzy multi-token phrase match (e.g. "the wender.com" matching "the vendor.com")
-        let entry_word_count = entry_trimmed.split_whitespace().count();
-        if entry_word_count >= 2 {
-            let words: Vec<String> = result.split_whitespace().map(|s| s.to_string()).collect();
-            if words.len() >= entry_word_count {
-                for i in 0..=(words.len() - entry_word_count) {
-                    let span_slice = &words[i..i + entry_word_count];
-                    let span_text = span_slice.join(" ");
-                    let span_compact: String = span_text
-                        .chars()
-                        .filter(|c| !c.is_whitespace() && (c.is_alphanumeric() || *c == '.'))
-                        .collect::<String>()
-                        .to_lowercase();
-
-                    let dist = levenshtein(&span_compact, &entry_compact);
-                    let p_span = phonetic_code(&span_compact.replace('.', " "));
-
-                    let is_match = if span_compact == entry_compact {
-                        true
-                    } else if dist <= 2 && !p_entry.is_empty() && p_span == p_entry {
-                        true
-                    } else {
-                        false
-                    };
-
-                    if is_match {
-                        result = replace_insensitive(&result, &span_text, entry_trimmed);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    result
-}
-
-fn is_common_english_word(lower: &str) -> bool {
-    const COMMON_WORDS: &[&str] = &[
-        "about", "above", "across", "after", "again", "against", "almost", "along", "already",
-        "also", "although", "always", "among", "another", "answer", "around", "because",
-        "before", "behind", "being", "below", "between", "both", "call", "came", "come",
-        "could", "different", "does", "done", "down", "during", "each", "early", "even",
-        "every", "find", "first", "found", "from", "gave", "give", "good", "great", "have",
-        "having", "head", "hear", "help", "here", "high", "home", "house", "into", "just",
-        "keep", "kind", "know", "large", "last", "leave", "left", "life", "light", "like",
-        "line", "little", "live", "long", "look", "made", "make", "many", "might", "more",
-        "most", "move", "much", "must", "name", "near", "need", "never", "next", "night",
-        "number", "often", "once", "only", "open", "order", "other", "over", "part", "people",
-        "place", "point", "read", "real", "right", "said", "same", "seem", "should", "show",
-        "small", "some", "something", "sound", "stand", "start", "state", "still", "such",
-        "take", "tell", "than", "that", "their", "them", "then", "there", "these", "they",
-        "thing", "think", "this", "those", "thought", "three", "through", "time", "together",
-        "under", "until", "upon", "very", "want", "water", "well", "went", "were", "what",
-        "when", "where", "which", "while", "white", "will", "with", "without", "word", "work",
-        "world", "would", "write", "year", "your",
-    ];
-    COMMON_WORDS.binary_search(&lower).is_ok()
-}
-
-fn correct_word(word: &str, dictionary: &[&String]) -> String {
-    if word.is_empty() {
-        return String::new();
-    }
-    let lower = word.to_lowercase();
-    for term in dictionary {
-        if term.to_lowercase() == lower {
-            return match_casing(word, term);
-        }
-    }
-
-    // Task 6 Bug A: never fuzzy- or phonetic-replace contractions, very short words,
-    // or common English words. Exact case-insensitive matches above already handled intentional terms.
-    let is_contraction = word.contains('\'') || word.contains('’');
-    let is_short = word.chars().count() < 4;
-    let is_common = is_common_english_word(&lower);
-    if is_contraction || is_short || is_common {
-        return word.to_string();
-    }
-
-    let p_word = phonetic_code(&lower);
-
-    // Phonetic matching pass
-    let mut best_phonetic: Option<&str> = None;
-    let mut best_phonetic_pdist = usize::MAX;
-    let mut best_phonetic_cdist = usize::MAX;
-
-    if !p_word.is_empty() {
-        for term in dictionary {
-            let term_lower = term.to_lowercase();
-            let p_term = phonetic_code(&term_lower);
-            if p_term.is_empty() {
-                continue;
-            }
-
-            let p_dist = levenshtein(&p_word, &p_term);
-            let c_dist = levenshtein(&lower, &term_lower);
-            let len_diff = (word.chars().count() as isize - term.chars().count() as isize).abs() as usize;
-
-            // Condition 1: Exact phonetic sound-alike match
-            // e.g. "lattice" -> "lattes" (LATS == LATS), "wender" -> "vendor" (VENDR == VENDR)
-            if p_dist == 0 && len_diff <= 3 {
-                let max_c_dist = (term.chars().count() / 2).max(2);
-                if c_dist <= max_c_dist && c_dist < best_phonetic_cdist {
-                    best_phonetic = Some(term.as_str());
-                    best_phonetic_pdist = 0;
-                    best_phonetic_cdist = c_dist;
-                }
-            }
-            // Condition 2: Near-phonetic match (phonetic edit distance 1) for longer words (>= 6 chars)
-            // e.g. "crochetant" (KROSTNT) -> "croissant" (KROSNT)
-            else if p_dist == 1 && p_word.len() >= 5 && p_term.len() >= 5 && len_diff <= 2 {
-                let max_c_dist = (term.chars().count() * 55 / 100).max(2);
-                if c_dist <= max_c_dist && (p_dist < best_phonetic_pdist || (p_dist == best_phonetic_pdist && c_dist < best_phonetic_cdist)) {
-                    best_phonetic = Some(term.as_str());
-                    best_phonetic_pdist = p_dist;
-                    best_phonetic_cdist = c_dist;
-                }
-            }
-        }
-    }
-
-    if let Some(matched) = best_phonetic {
-        return match_casing(word, matched);
-    }
-
-    // Levenshtein character edit distance fallback:
-    // Scaled to word length: short words (<4 chars) require exact match,
-    // medium words allow 1-2 edits, long words allow up to len/3 edits.
-    let mut best: Option<&str> = None;
-    let mut best_dist = usize::MAX;
-    for term in dictionary {
-        let term_len = term.chars().count();
-        let max_dist = match term_len {
-            0..=3 => 0,
-            4..=5 => 1,
-            6..=8 => 2,
-            _ => (term_len / 3).max(2),
-        };
-        if max_dist == 0 {
-            continue;
-        }
-        let dist = levenshtein(&lower, &term.to_lowercase());
-        if dist <= max_dist && dist < best_dist {
-            best = Some(term.as_str());
-            best_dist = dist;
-        }
-    }
-    match_casing(word, best.unwrap_or(word))
-}
-
-/// Real personal-dictionary correction, run on every dictation: swaps in
-/// the user's taught spelling for a near-miss the STT model produced.
-/// Multi-word phrases and domain names get exact and fuzzy glued/phonetic replacement;
-/// single words get phonetic sound-alike and scaled edit-distance matching.
-fn apply_personal_dictionary(text: &str, dictionary: &[String]) -> String {
-    if dictionary.is_empty() || text.trim().is_empty() {
-        return text.to_string();
-    }
-
-    // Step 1: Domain and multi-word phrase corrections
-    let result = apply_domain_and_phrase_corrections(text, dictionary);
-
-    // Step 2: Single word corrections
-    let single_words: Vec<&String> = dictionary
-        .iter()
-        .filter(|d| !d.trim().contains(' ') && !d.trim().contains('.'))
-        .collect();
-
-    if single_words.is_empty() {
-        return result;
-    }
-
-    let mut out = String::with_capacity(result.len());
-    let mut word = String::new();
-    for c in result.chars() {
-        if c.is_alphanumeric() || c == '\'' || c == '’' {
-            word.push(c);
-        } else {
-            out.push_str(&correct_word(&word, &single_words));
-            word.clear();
-            out.push(c);
-        }
-    }
-    out.push_str(&correct_word(&word, &single_words));
-    out
+    own_words::apply_snippets(&own_words::apply_dictionary(&formatted, &settings.personal_dictionary), &settings.snippets)
 }
 
 /// Runs on a spawned worker thread (never the shortcut-handler thread, and
@@ -2344,8 +1993,8 @@ fn run_dictation_pipeline(
     dictation_id: u64,
     target_hwnd: isize,
     for_wizard: bool,
+    _working: Working,
 ) {
-    let _working = Working::new();
     let live_session = take_live(dictation_id);
     if is_dictation_cancelled(dictation_id) {
         debug_log(&app, "pipeline aborted: dictation cancelled by user before processing");
@@ -2477,7 +2126,7 @@ fn run_dictation_pipeline(
         words_count: text.split_whitespace().count() as u32,
         audio_duration: duration_sec,
         audio_path: String::new(),
-        title: None,
+        title: heuristic_title(&text),
     };
 
     let pasted = persist_and_paste(&app, session, target_hwnd);
@@ -2495,11 +2144,10 @@ fn run_dictation_pipeline(
         drop(_guard);
         let _ = app.emit("ivy://history-updated", ());
     }
-    // Paste has already happened — nothing below this can add latency to
-    // what the user is actually waiting on. Runs on its own thread so a
-    // slow/cold model load never delays `ivy://dictation-complete` either.
-    spawn_title_generation(&app, id.clone(), text.clone());
-    let rewritable = pasted && can_swap(target_hwnd, &text);
+    let rewritable = pasted && load_settings(&app).grammar_and_formal && can_swap(target_hwnd, &text);
+    if rewritable {
+        write_ahead(&app, &id, &text);
+    }
     let _ = app.emit(
         "ivy://dictation-complete",
         DictationComplete { dictation_id, success: true, reason: String::new(), active_app, session_id: id, pasted, rewritable, text },
@@ -2520,7 +2168,7 @@ struct RetryResult {
 /// (right after a failure) and History's retry action (any time after).
 /// Updates the existing entry in place on success, copies the result to clipboard,
 /// and pastes the result; leaves it untouched on a second failure.
-#[tauri::command]
+#[tauri::command(async)]
 fn retry_transcription(app: tauri::AppHandle, id: String) -> Result<RetryResult, String> {
     if !is_valid_session_id(&id) {
         return Err("invalid session id format".into());
@@ -2532,9 +2180,13 @@ fn retry_transcription(app: tauri::AppHandle, id: String) -> Result<RetryResult,
     impl Drop for RetryGuard {
         fn drop(&mut self) {
             RETRYING.store(false, Ordering::SeqCst);
+            if is_paused() {
+                unload_models(); // a pause keeps them out of memory
+            }
         }
     }
     let _retry_guard = RetryGuard;
+    let _working = Working::new(); // the speed test waits, and no game takes the model away
 
     let sessions = load_history(&app);
     let idx = sessions.iter().position(|s| s.id == id).ok_or("no such session")?;
@@ -2628,20 +2280,6 @@ fn heuristic_title(text: &str) -> Option<String> {
     Some(title)
 }
 
-/// Instant title generation for History entries — runs immediately without loading
-/// or running any neural models.
-fn spawn_title_generation(app: &tauri::AppHandle, id: String, text: String) {
-    let Some(title) = heuristic_title(&text) else { return };
-    let app = app.clone();
-    let _guard = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut sessions = load_history(&app);
-    if let Some(s) = sessions.iter_mut().find(|s| s.id == id) {
-        s.title = Some(title);
-    }
-    write_history_atomic(&app, &sessions);
-    let _ = app.emit("ivy://history-updated", ());
-}
-
 /// Terminals have no undo for a paste (and Ctrl+Z means something else to the programs in them), so there the old
 /// text goes with Backspace.
 fn is_terminal(hwnd: isize) -> bool {
@@ -2672,8 +2310,106 @@ fn can_swap(hwnd: isize, text: &str) -> bool {
     !is_terminal(hwnd) || (!text.contains('\n') && text.chars().count() <= 600)
 }
 
+/// Dictation `id` in `tone`, written now unless it was before; `now` is what the app shows. None: `stop` said so first.
+fn version(app: &tauri::AppHandle, id: &str, tone: &str, now: &str, stop: &dyn Fn() -> bool) -> Result<Option<String>, String> {
+    let (original, made) = {
+        let mut v = VERSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        // A retry can give the same dictation other words: the versions made of the old ones no longer count.
+        if v.0 != id || !v.1.iter().any(|(_, text)| text == now) {
+            *v = (id.to_string(), vec![("original".into(), now.to_string())]);
+        }
+        (v.1[0].1.clone(), v.1.iter().find(|(t, _)| *t == tone).map(|(_, text)| text.clone()))
+    };
+    if made.is_some() {
+        return Ok(made);
+    }
+    let how = rewrite::Tone::from_label(tone).ok_or("unknown tone")?;
+    if !model::REWRITE.is_ready() {
+        let s = model::REWRITE.status();
+        return Err(match s.state {
+            "missing" | "failed" => "needs-download".into(),
+            _ if s.total > 0 => format!("Grammar and Formal are still downloading \u{b7} {}%", s.done * 100 / s.total),
+            _ => "Grammar and Formal are still downloading".to_string(),
+        });
+    }
+    if stop() {
+        return Ok(None);
+    }
+    let settings = load_settings(app);
+    // Saved texts stay as they were saved (Yash, 2026-10-07). Nothing else was said: nothing to do.
+    if settings.snippets.iter().any(|s| s.text.trim() == original.trim()) {
+        return Ok(Some(original));
+    }
+    let (plain, saved) = own_words::hide_snippets(&original, &settings.snippets);
+    // Before speech leaves the card for nothing.
+    if let Some(no) = rewrite::refusal(how, &plain) {
+        return Err(no.into());
+    }
+    let t = Instant::now();
+    speech_makes_way(app);
+    let dictionary = settings.personal_dictionary;
+    let Some(text) = rewrite::rewrite(&rewrite_file(app), !rewrites_on_card(app), how, &plain, &dictionary, stop)? else {
+        debug_log(app, &format!("slider: {tone} stopped after {}ms", t.elapsed().as_millis()));
+        return Ok(None);
+    };
+    let text = own_words::show_snippets(&own_words::apply_dictionary(&text, &dictionary), &saved);
+    debug_log(app, &format!("slider: {tone} written in {}ms, {} -> {} chars", t.elapsed().as_millis(), original.chars().count(), text.chars().count()));
+    let mut v = VERSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if v.0 == id {
+        v.1.push((tone.to_string(), text.clone()));
+    }
+    Ok(Some(text))
+}
+
+/// Who picked Grammar or Formal for the last dictation most likely wants it again: it's written while the overlay still
+/// says "Pasted", so on a processor the pick has seconds less to wait (2026-12-25). Skip the slider once and it stops.
+fn write_ahead(app: &tauri::AppHandle, id: &str, text: &str) {
+    let (_, tone) = std::mem::take(&mut *LAST_PICK.lock().unwrap_or_else(|e| e.into_inner()));
+    if !is_recording() {
+        write_before_pick(app, id, &tone, text, None);
+    }
+}
+
+/// The pointer rests on a tone of the slider: it's written from now on, so the click has less to wait for (2026-12-26).
+/// `tone` is empty when the pointer has left.
+#[tauri::command(async)]
+fn aim_tone(app: tauri::AppHandle, id: String, tone: String) {
+    let aim = AIM.fetch_add(1, Ordering::SeqCst) + 1;
+    if tone.is_empty() || !is_valid_session_id(&id) {
+        return;
+    }
+    if let Some(s) = load_history(&app).into_iter().find(|s| s.id == id) {
+        write_before_pick(&app, &id, &tone, &s.full_transcript, Some(aim));
+    }
+}
+
+/// With `aim`, only as long as the pointer stays where it is, or until it clicks there.
+fn write_before_pick(app: &tauri::AppHandle, id: &str, tone: &str, text: &str, aim: Option<u64>) {
+    if rewrite::Tone::from_label(tone).is_none() || !rewrites(app) {
+        return;
+    }
+    let (app, id, tone, text, start) = (app.clone(), id.to_string(), tone.to_string(), text.to_string(), TONE_PICK.load(Ordering::SeqCst));
+    std::thread::spawn(move || {
+        // A pick waits for this lock, then finds its text ready. Another pick, or a new dictation, ends this.
+        let _one = SWAPPING.lock().unwrap_or_else(|e| e.into_inner());
+        let _working = Working::new();
+        let wanted = (id.clone(), tone.clone());
+        let stop = || match TONE_PICK.load(Ordering::SeqCst) - start {
+            0 => aim.is_some_and(|a| a != AIM.load(Ordering::SeqCst)),
+            1 => *LAST_PICK.lock().unwrap_or_else(|e| e.into_inner()) != wanted,
+            _ => true,
+        };
+        if stop() {
+            return;
+        }
+        if let Err(e) = version(&app, &id, &tone, &text, &stop) {
+            debug_log(&app, &format!("slider, ahead: {e}"));
+        }
+    });
+}
+
 /// Original | Grammar | Formal: the user picked `tone` on the slider that shows for a few seconds after a real paste
-/// (`FloatingCapsule.tsx`). Never runs by itself, and always works from what Ivy typed first, so going back and
+/// (`FloatingCapsule.tsx`). Never swaps by itself, and always works from what Ivy typed first, so going back and
 /// forth never piles up changes. Swaps the pasted text for that version, in the same window. A newer pick, or a new
 /// dictation, ends it without a swap. The error is shown to the user; "needs-download" asks for the model.
 #[tauri::command(async)]
@@ -2682,6 +2418,7 @@ fn set_text_tone(app: tauri::AppHandle, id: String, tone: String) -> Result<(), 
         return Err("invalid session id format".into());
     }
     const MOVED: &str = "You switched windows, so nothing was changed";
+    *LAST_PICK.lock().unwrap_or_else(|e| e.into_inner()) = (id.clone(), tone.clone());
     let pick = TONE_PICK.fetch_add(1, Ordering::SeqCst) + 1;
     let stop = || TONE_PICK.load(Ordering::SeqCst) != pick;
     let _one = SWAPPING.lock().unwrap_or_else(|e| e.into_inner());
@@ -2695,40 +2432,7 @@ fn set_text_tone(app: tauri::AppHandle, id: String, tone: String) -> Result<(), 
     if !in_front() {
         return Err(MOVED.into());
     }
-    let (original, made) = {
-        let mut v = VERSIONS.lock().unwrap_or_else(|e| e.into_inner());
-        if v.0 != id {
-            *v = (id.clone(), vec![("original".into(), now.clone())]);
-        }
-        (v.1[0].1.clone(), v.1.iter().find(|(t, _)| *t == tone).map(|(_, text)| text.clone()))
-    };
-    let next = match made {
-        Some(text) => text,
-        None => {
-            let how = rewrite::Tone::from_label(&tone).ok_or("unknown tone")?;
-            if !model::REWRITE.is_ready() {
-                let s = model::REWRITE.status();
-                return Err(match s.state {
-                    "missing" | "failed" => "needs-download".into(),
-                    _ if s.total > 0 => format!("Grammar and Formal are still downloading \u{b7} {}%", s.done * 100 / s.total),
-                    _ => "Grammar and Formal are still downloading".to_string(),
-                });
-            }
-            let t = Instant::now();
-            let dictionary = load_settings(&app).personal_dictionary;
-            let Some(text) = rewrite::rewrite(&rewrite_file(&app), !should_use_gpu(&app), how, &original, &dictionary, &stop)? else {
-                debug_log(&app, &format!("slider: {tone} stopped after {}ms", t.elapsed().as_millis()));
-                return Ok(());
-            };
-            let text = apply_personal_dictionary(&text, &dictionary);
-            debug_log(&app, &format!("slider: {tone} written in {}ms, {} -> {} chars", t.elapsed().as_millis(), original.chars().count(), text.chars().count()));
-            let mut v = VERSIONS.lock().unwrap_or_else(|e| e.into_inner());
-            if v.0 == id {
-                v.1.push((tone.clone(), text.clone()));
-            }
-            text
-        }
-    };
+    let Some(next) = version(&app, &id, &tone, &now, &stop)? else { return Ok(()) };
     if stop() || next == now {
         return Ok(());
     }
@@ -2773,10 +2477,15 @@ fn rewrite_file(app: &tauri::AppHandle) -> std::path::PathBuf {
 /// The pointer is on the slider: load the model now, so the pick answers sooner.
 #[tauri::command(async)]
 fn warm_rewriter(app: tauri::AppHandle) {
-    if model::REWRITE.is_ready() {
+    if rewrites(&app) {
         let _working = Working::new();
-        if let Err(e) = rewrite::warm(&rewrite_file(&app), !should_use_gpu(&app)) {
+        speech_makes_way(&app);
+        if is_recording() {
+            return;
+        }
+        if let Err(e) = rewrite::warm(&rewrite_file(&app), !rewrites_on_card(&app)) {
             debug_log(&app, &format!("slider: {e}"));
+            model::REWRITE.drop_damaged(&app, &rewrite_dir(&app)); // the slider offers the download then
         }
     }
 }
@@ -2786,13 +2495,22 @@ fn rewrite_model_status() -> model::Status {
     model::REWRITE.status()
 }
 
+static REWRITE_WANTED: AtomicBool = AtomicBool::new(false);
+
 /// Settings and the overlay's "Download": the only way this model is ever fetched.
 #[tauri::command]
 fn download_rewrite_model(app: tauri::AppHandle) {
-    model::REWRITE.ensure(&app, rewrite_dir(&app), |_, _| {});
+    // In the setup it waits its turn (`model_ready` starts it): the speech model, which everything waits for, would take
+    // twice as long. The speed test waits for both (Yash, 2026-12-26: "let all the download complete and then start the test").
+    REWRITE_WANTED.store(true, Ordering::SeqCst);
+    if !model::SPEECH.is_ready() {
+        return model::REWRITE.queue(&app);
+    }
+    REWRITE_WANTED.store(false, Ordering::SeqCst);
+    model::REWRITE.ensure(&app, rewrite_dir(&app), |app, _| test_pc(app, false));
 }
 
-/// Frees both models: a game needs the memory, or the user switched between graphics card and processor.
+/// Frees both models: a game needs the memory, or Ivy is paused.
 fn unload_models() {
     lite::unload_engine();
     rewrite::unload();
@@ -2802,7 +2520,7 @@ fn unload_models() {
 /// folder as a plain, permanent .wav — independent of the daily retention
 /// on Ivy's internal copy. Returns the destination path for a confirmation
 /// toast.
-#[tauri::command]
+#[tauri::command(async)]
 fn extract_audio(app: tauri::AppHandle, id: String) -> Result<String, String> {
     if !is_valid_session_id(&id) {
         return Err("invalid session id format".into());
@@ -2825,7 +2543,7 @@ fn extract_audio(app: tauri::AppHandle, id: String) -> Result<String, String> {
     Ok(dest.to_string_lossy().into_owned())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_audio_input_devices() -> Vec<String> {
     audio::list_input_device_names()
 }
@@ -2833,7 +2551,7 @@ fn list_audio_input_devices() -> Vec<String> {
 // Re-paste an existing transcript from History. Copies to the clipboard and,
 // when the previously focused window is still the foreground one, sends the
 // paste — same guarded path a fresh dictation takes.
-#[tauri::command]
+#[tauri::command(async)]
 fn repaste_transcript(text: String) -> Result<bool, String> {
     check_rate_limit(&LAST_PASTE_TIMESTAMP, 100)?;
     let trimmed = text.trim();
@@ -2949,9 +2667,6 @@ fn send_ctrl_key(vk: u16) -> bool {
     sent == inputs.len() as u32
 }
 
-/// Waits for physical modifier keys to be released after a global shortcut press,
-/// and synthesizes explicit key-ups for all modifiers so Windows' keyboard state
-/// is clean before injecting synthetic Ctrl keystrokes.
 fn send_backspaces(n: usize) -> bool {
     #[link(name = "user32")]
     extern "system" {
@@ -2970,6 +2685,9 @@ fn send_backspaces(n: usize) -> bool {
     true
 }
 
+/// Waits for physical modifier keys to be released after a global shortcut press,
+/// and synthesizes explicit key-ups for all modifiers so Windows' keyboard state
+/// is clean before injecting synthetic Ctrl keystrokes.
 fn release_held_modifiers() {
     #[link(name = "user32")]
     extern "system" {
@@ -3311,6 +3029,25 @@ fn position_capsule_window(app: &tauri::AppHandle) {
     }
 }
 
+/// Up to 0.4.0, the browser part of Ivy's window kept what was typed into its fields and offered it again: words of the
+/// dictionary, triggers, also deleted ones. A field with such a word in it turned white (Yash, 2026-12-27). That is off now
+/// (`generalAutofillEnabled`), and what is still there goes.
+fn forget_typed_words(window: &tauri::WebviewWindow) {
+    use webview2_com::{ClearBrowsingDataCompletedHandler, Microsoft::Web::WebView2::Win32::*};
+    use windows_core::Interface;
+    let _ = window.with_webview(|w| {
+        let cleared = unsafe {
+            w.controller().CoreWebView2().and_then(|w| w.cast::<ICoreWebView2_13>()?.Profile()?.cast::<ICoreWebView2Profile2>()?.ClearBrowsingData(
+                COREWEBVIEW2_BROWSING_DATA_KINDS_GENERAL_AUTOFILL,
+                &ClearBrowsingDataCompletedHandler::create(Box::new(|_| Ok(()))),
+            ))
+        };
+        if let Err(e) = cleared {
+            log::warn!("Ivy: words typed in older versions are still in the browser's memory: {e}");
+        }
+    });
+}
+
 fn spawn_capsule_window(app: &tauri::AppHandle) {
     let builder = WebviewWindowBuilder::new(
         app,
@@ -3318,7 +3055,7 @@ fn spawn_capsule_window(app: &tauri::AppHandle) {
         WebviewUrl::App("capsule.html".into()),
     )
     .title("Ivy Capsule")
-    .inner_size(440.0, 100.0)
+    .inner_size(440.0, 132.0) // the slider's pill is 104 high, and its droplets need room
     .decorations(false)
     .transparent(true)
     .always_on_top(true)
@@ -3326,6 +3063,7 @@ fn spawn_capsule_window(app: &tauri::AppHandle) {
     .shadow(false)
     .resizable(false)
     .focused(false)
+    .general_autofill_enabled(false) // both windows share this switch, so the last one made decides
     .visible(false);
     let built = builder.build();
 
@@ -3392,11 +3130,15 @@ fn retry_model_download(app: tauri::AppHandle) {
 }
 
 /// The speech model is usable: pre-load it. Right after the first-start download (setup wizard not done yet),
-/// also bring the window back so the wizard opens by itself, even if it was closed meanwhile. Once only:
-/// a model that was already here, or any later download, never opens the window (Yash, 2026-10-08).
+/// also bring the window back if it was closed meanwhile. Once only: a model that was already here, or any later
+/// download, never opens the window (Yash, 2026-10-08), and a window that is open anyway doesn't jump to the front.
 fn model_ready(app: &tauri::AppHandle, just_downloaded: bool) {
+    if REWRITE_WANTED.load(Ordering::SeqCst) {
+        download_rewrite_model(app.clone());
+    }
     prewarm(app);
-    if just_downloaded && !load_settings(app).onboarding_completed {
+    let shown = app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(true));
+    if just_downloaded && !shown && !load_settings(app).onboarding_completed {
         show_main_window(app.clone());
     }
 }
@@ -3410,28 +3152,113 @@ fn hide_capsule_window(app: tauri::AppHandle) {
     bridge_capsule_show(&app, false);
 }
 
+/// A dictation is being recorded, started or written.
+fn is_dictating() -> bool {
+    is_recording() || WORKING.load(Ordering::SeqCst) > 0
+}
+
+/// Measures what Ivy doesn't know yet about this PC, then goes where that says.
+fn test_pc(app: &tauri::AppHandle, again: bool) {
+    let then = app.clone();
+    pc_test::run(app, again, move || {
+        hold_still(3000); // the setup sees within a second that this is done, and then holds longer for its animation
+        move_model(&then);
+        // The setup's last step waits for this. Whoever went to another program meanwhile sees Ivy light up in the taskbar.
+        if let (false, Some(w)) = (load_settings(&then).onboarding_completed, then.get_webview_window("main")) {
+            let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
+        }
+    });
+}
+
 /// Loads the model in the background, with a practice pass, so the next dictation starts at once
-/// (Yash: "the first reply takes a lot of time"). At startup and when a full-screen app goes away.
+/// (Yash: "the first reply takes a lot of time"). At startup, after a pause, and when the graphics card is free again.
 fn prewarm(app: &tauri::AppHandle) {
-    if !model::SPEECH.is_ready() {
-        return; // model.rs `ensure` pre-warms once the download is done
+    // model.rs `ensure` pre-warms once the download is done, and `resume_ivy` after a pause.
+    if !model::SPEECH.is_ready() || is_paused() {
+        return;
     }
     let app = app.clone();
     std::thread::spawn(move || {
-        let models = models_dir(&app);
-        let prefer_gpu = should_use_gpu(&app);
         let t_warm = std::time::Instant::now();
-        match lite::engine(&models, !prefer_gpu) {
+        match load_speech(&app) {
             Ok(eng) => {
                 let backend = if eng.is_cpu_mode { "CPU" } else { "GPU (Vulkan)" };
-                if let Err(e) = live::warm_up(&eng) {
-                    debug_log(&app, &format!("practice pass failed: {e}"));
-                }
-                debug_log(&app, &format!("lite engine pre-warmed via {backend} in {}ms (incl. a practice pass)", t_warm.elapsed().as_millis()));
+                let note = live::warm_up(&eng).unwrap_or_else(|e| format!("practice pass failed: {e}"));
+                debug_log(&app, &format!("lite engine pre-warmed via {backend} in {}ms (incl. a practice pass); {note}", t_warm.elapsed().as_millis()));
             }
             Err(e) => {
                 debug_log(&app, &format!("lite engine pre-warm failed: {e}"));
+                let dir = models_dir(&app).join("ivy-lite");
+                if model::SPEECH.drop_damaged(&app, &dir) {
+                    debug_log(&app, "the speech model is damaged and comes again");
+                    return model::SPEECH.ensure(&app, dir, model_ready);
+                }
             }
+        }
+        test_pc(&app, false); // also after a failure: the setup waits for its end
+    });
+}
+
+/// Until when an animation in the window runs. Loading or freeing a model on the card that draws the window stops the picture
+/// (Yash, 2026-12-26: "a very big lag"), and a second later is soon enough for it.
+static STILL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+#[tauri::command]
+fn hold_still(ms: u64) {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(ms.min(10_000));
+    let mut still = STILL.lock().unwrap_or_else(|e| e.into_inner());
+    if still.is_none_or(|t| t < until) {
+        *still = Some(until);
+    }
+}
+
+fn is_still() -> bool {
+    STILL.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| std::time::Instant::now() < t)
+}
+
+/// The charger went out or in, or the user switched between graphics card and processor: loads the model in the new place
+/// in the background. Dictations go on with the old one until then.
+fn move_model(app: &tauri::AppHandle) {
+    if pc_test::doing().is_some() {
+        return; // it has a second model loaded, and moves this one when it is done
+    }
+    if is_paused() || !model::SPEECH.is_ready() {
+        rewrite::unload();
+        lite::unload_engine();
+        return;
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // Loading beside a dictation makes that one slow. The charger's event waits by itself, the switch in Settings doesn't.
+        // Several clicks wait together: the first one that goes on does what the last one wants.
+        while is_dictating() || is_still() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if is_paused() {
+            return; // in the meantime; the end of the pause loads the model
+        }
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        rewrite::unload();
+        rewrite::IN_TURN.store(false, Ordering::SeqCst); // whatever turn it was, speech goes where it belongs now
+        let t = std::time::Instant::now();
+        let note = Mutex::new(String::new());
+        let ready = |e: &std::sync::Arc<lite::LiteEngine>| {
+            *note.lock().unwrap_or_else(|e| e.into_inner()) = live::warm_up(e).unwrap_or_else(|e| format!("practice pass failed: {e}"));
+        };
+        match lite::move_engine(&models_dir(&app), || !speech_on_card(&app), ready) {
+            Ok(Some(e)) => {
+                debug_log(&app, &format!(
+                    "model moved to the {} in {}ms (incl. a practice pass); {}",
+                    if e.is_cpu_mode { "CPU" } else { "GPU (Vulkan)" },
+                    t.elapsed().as_millis(),
+                    note.lock().unwrap_or_else(|e| e.into_inner())
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => debug_log(&app, &format!("model not moved: {e}")),
+        }
+        if is_paused() {
+            unload_models();
         }
     });
 }
@@ -3452,6 +3279,7 @@ fn handle_hotkey_down(app: &tauri::AppHandle) {
             _ => "Speech model almost ready · try again in a moment".to_string(),
         };
         debug_log(app, &format!("hotkey-down ignored: speech model not ready ({})", s.state));
+        let _ = app.emit("ivy://shortcut-pressed", ()); // the setup's first step runs beside the download
         if !WIZARD_ACTIVE.load(Ordering::SeqCst) {
             position_capsule_window(app);
             bridge_capsule_show(app, true);
@@ -3461,7 +3289,7 @@ fn handle_hotkey_down(app: &tauri::AppHandle) {
     }
     // First press after a silent GPU-busy unload (Yash, 2026-11-02): no recording. The capsule says "High GPU usage
     // detected", counts 3-2-1 while the model loads on CPU, then asks for Alt+Space again.
-    if gpu_monitor::is_vram_evicted() && !WIZARD_ACTIVE.load(Ordering::SeqCst) && GPU_EVICT_NOTE_PENDING.swap(false, Ordering::SeqCst) {
+    if gpu_monitor::is_vram_evicted() && !WIZARD_ACTIVE.load(Ordering::SeqCst) && GPU_EVICT_NOTE_PENDING.swap(false, Ordering::SeqCst) && !lite::is_there() {
         debug_log(app, "first hotkey after GPU-busy unload: loading the model on CPU, no recording this press");
         position_capsule_window(app);
         bridge_capsule_show(app, true);
@@ -3504,6 +3332,7 @@ fn handle_hotkey_down(app: &tauri::AppHandle) {
         return;
     }
     TONE_PICK.fetch_add(1, Ordering::SeqCst); // a rewrite of the last dictation stops here
+    live::GIVE_WAY.store(true, Ordering::SeqCst); // and so does a test of this PC
     let id = next_dictation_id();
     ACTIVE_ID.store(id, Ordering::SeqCst);
     let fg = capture_foreground_hwnd();
@@ -3610,6 +3439,9 @@ fn handle_hotkey_up(app: &tauri::AppHandle) {
     // does file I/O; holding the lock across either would block every other
     // `PENDING`/`LAST_EXTERNAL_HWND` access (including a panic anywhere in
     // that span poisoning the lock) for as long as it takes.
+    // Counts as working from before the recording leaves `PENDING`: a charger moved while talking used to pull the model
+    // out in the gap between the two, right under this dictation (2026-12-25).
+    let working = Working::new();
     let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
     let Some(pending) = pending else {
         // Nothing was ever recording (e.g. the mic-error path above already
@@ -3619,7 +3451,7 @@ fn handle_hotkey_up(app: &tauri::AppHandle) {
     };
     let _ = app.emit("ivy://hotkey-up", ());
     if is_dictation_cancelled(pending.id) {
-        let _ = pending.recorder.stop();
+        drop(audio::Wiped(pending.recorder.stop()));
         return;
     }
     let recorder_info = pending.recorder.info();
@@ -3637,6 +3469,7 @@ fn handle_hotkey_up(app: &tauri::AppHandle) {
             dictation_id,
             target_hwnd,
             for_wizard,
+            working,
         );
     });
 }
@@ -3717,20 +3550,21 @@ fn set_ctrl_shift(app: &tauri::AppHandle, on: bool) {
     modifier_hotkey::set_enabled(on, move |key, at| {
         // Nothing slow here (no log file write): this runs on the 15 ms keyboard poll, and a stalled poll missed a
         // quick second tap (live test, 2026-11-02). The worker logs each key.
-        if key == modifier_hotkey::Key::Press && gpu_monitor::is_sleeping() {
-            return;
-        }
         queue_dictation_key(&app, key, at);
     });
 }
 
-/// Turns the dictation key on or off (pause, full-screen sleep), whichever key the user picked.
+/// Turns the dictation key on or off for a pause, whichever key the user picked.
 fn set_dictation_key_active(app: &tauri::AppHandle, on: bool) {
     let spec = load_settings(app).hotkey;
     if spec == modifier_hotkey::SPEC {
         set_ctrl_shift(app, on);
     } else if let Some(h) = parse_hotkey(&spec) {
-        let _ = if on { app.global_shortcut().register(h) } else { app.global_shortcut().unregister(h) };
+        if on {
+            take_shortcut(app, &spec, h);
+        } else {
+            let _ = app.global_shortcut().unregister(h);
+        }
     }
 }
 
@@ -3760,7 +3594,7 @@ fn pause_changed(app: &tauri::AppHandle) {
 struct PauseMenuItem(tauri::menu::MenuItem<tauri::Wry>);
 
 /// Returns when the pause ends (ms since 1970).
-#[tauri::command]
+#[tauri::command(async)]
 fn pause_ivy(app: tauri::AppHandle, minutes: u32) -> Result<u64, String> {
     if minutes == 0 || minutes > MAX_PAUSE_MINUTES {
         return Err("Pause for 1 minute up to 24 hours.".into());
@@ -3797,11 +3631,8 @@ fn resume_ivy(app: tauri::AppHandle) {
     if PAUSED_UNTIL_MS.swap(0, Ordering::SeqCst) == 0 {
         return;
     }
-    // While a full-screen app is in front the key stays off; waking from that turns it back on.
-    if !gpu_monitor::is_sleeping() {
-        set_dictation_key_active(&app, true);
-        prewarm(&app);
-    }
+    set_dictation_key_active(&app, true);
+    prewarm(&app);
     debug_log(&app, "resumed");
     pause_changed(&app);
 }
@@ -4058,8 +3889,11 @@ fn cancel_dictation_internal(app: &tauri::AppHandle, reason: &str) {
     // `handle_hotkey_up` already documents and avoids the same way.
     let pending = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(pending) = pending {
-        let _ = pending.recorder.stop();
+        drop(audio::Wiped(pending.recorder.stop()));
     }
+    // What was read of it so far goes too. Left there, it held on to the model: Ivy said that it had freed 3 GB for a game or a
+    // pause, and had not (2026-12-27). On a thread, because it first finishes the piece it is reading.
+    std::thread::spawn(move || drop(take_live(id)));
     // The overlay fades out and hides itself (CapsuleWindow.tsx). Hidden here, it would keep its last picture and show
     // it for a moment the next time; hidden by the pipeline, it took a newer recording's overlay away.
     let _ = app.emit("ivy://dictation-cancelled", ());
@@ -4087,64 +3921,140 @@ fn stop_manual_dictation(app: tauri::AppHandle) {
     handle_hotkey_up(&app);
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct HardwareStatusDto {
-    active_engine: String,
-    configured_mode: String,
-    gpu_name: String,
-    gpu_usage_percent: u32,
-    vram_used_mb: u64,
-    vram_total_mb: u64,
-    is_evicted: bool,
-    on_battery: bool,
+/// GB: what Ivy takes at most with each choice, what other programs use right now, and all there is.
+#[derive(Serialize)]
+struct Memory {
+    both: f64,
+    cpu: f64,
+    card: f64,
+    others: f64,
+    all: f64,
 }
 
-#[tauri::command]
-fn get_hardware_status(app: tauri::AppHandle) -> HardwareStatusDto {
-    let settings = load_settings(&app);
-    let telemetry = gpu_monitor::query_gpu_telemetry();
-    let is_evicted = gpu_monitor::is_vram_evicted();
-    let on_battery = gpu_monitor::is_on_battery();
+/// What speech, and Grammar and Formal, take for themselves in GB: in the PC's memory for the processor, or on the graphics card.
+/// The same files on every PC. Measured on 2026-12-27 (lab: magnet/memory.py), as Task Manager shows it.
+const IN_RAM: [f64; 2] = [3.1, 3.3];
+const ON_CARD: [f64; 2] = [3.3, 3.0];
+/// Ivy's window, and what a graphics driver keeps in the PC's memory as soon as it works for Ivy.
+const WINDOW: f64 = 0.2;
+const DRIVER: f64 = 0.3;
 
-    let active_engine = if on_battery {
-        "cpu".to_string()
-    } else if is_evicted {
-        "evicted".to_string()
-    } else if settings.hardware_mode == "cpu" {
-        "cpu".to_string()
-    } else {
-        "gpu".to_string()
-    };
+/// (PC's memory, card's) in GB that a choice takes. `own`: the card has memory of its own. Otherwise it uses the PC's.
+/// `turns`: only one of the two is on the card at a time.
+fn needs(works: &[Work; 2], rewrites: bool, own: bool, turns: bool) -> (f64, f64) {
+    let (mut ram, mut card) = (WINDOW, 0.0_f64);
+    for (i, work) in works.iter().enumerate().take(1 + rewrites as usize) {
+        if work.on == pc_test::Place::Chip {
+            ram += IN_RAM[i];
+        } else {
+            card = if turns { card.max(ON_CARD[i]) } else { card + ON_CARD[i] };
+        }
+    }
+    if card > 0.0 {
+        ram += DRIVER;
+    }
+    if own { (ram, card) } else { (ram + card, 0.0) }
+}
 
-    HardwareStatusDto {
-        active_engine,
-        configured_mode: settings.hardware_mode,
-        gpu_name: telemetry.adapter_name,
-        gpu_usage_percent: telemetry.usage_percent,
-        vram_used_mb: telemetry.used_vram_mb,
-        vram_total_mb: telemetry.total_vram_mb,
-        is_evicted,
-        on_battery,
+/// One of the three choices, for Settings and the setup: which machine does the job, and its ms if they are measured.
+#[derive(Serialize)]
+struct Work {
+    on: pc_test::Place,
+    /// The shortest and the longest: Grammar and Formal take longer when their model isn't in memory yet.
+    ms: Option<(u32, u32)>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WhereDto {
+    recommended: pc_test::Choice,
+    /// "none", "battery", "busy" or "broken": only the processor works for now, whatever is chosen.
+    card_off: Option<&'static str>,
+    /// Words, then Grammar and Formal.
+    both: [Work; 2],
+    cpu: [Work; 2],
+    card: [Work; 2],
+    testing: bool,
+    /// The test ended since Ivy started. Without numbers: it couldn't be done (battery, a game, too little memory).
+    tried: bool,
+    /// What the test is timing right now.
+    doing: Option<(pc_test::Place, pc_test::Job)>,
+    /// Grammar and Formal can only be timed once their model is there.
+    can_rewrite: bool,
+    ram: Memory,
+    /// The graphics card's own. None: it has none.
+    vram: Option<Memory>,
+    /// GB that Grammar and Formal take: in the PC's memory, on the card.
+    tones_gb: [f64; 2],
+}
+
+#[tauri::command(async)]
+fn where_ivy_runs(app: tauri::AppHandle) -> WhereDto {
+    use pc_test::Place::{Card, Chip};
+    let t = pc_test::times(&app);
+    let words = |on| Work { on, ms: if on == Chip { t.words.chip } else { t.words.card }.map(|ms| (ms, ms)) };
+    let tones = |on| Work { on, ms: if on == Chip { t.tones.chip } else { t.tones.card } };
+    let place = |on_card| if on_card { Card } else { Chip };
+    let both = [words(Chip), tones(place(rewrite::card_is_large_enough(false)))];
+    let cpu = [words(Chip), tones(Chip)];
+    // Taking turns, the model for Grammar and Formal is loaded for every pick.
+    let turns = can_take_turns(&app) && !rewrite::card_is_large_enough(true);
+    let fresh = Work { on: Card, ms: t.tones.card.map(|(_, ms)| (ms + LEAVES_MS, ms + LEAVES_MS)) };
+    let card = [words(Card), if turns { fresh } else { tones(place(rewrite::card_is_large_enough(true))) }];
+    let rewrites = rewrites(&app);
+    let vram = gpu_monitor::card_use_gb().filter(|_| lite::has_card());
+    let [b, c, g] = [&both, &cpu, &card].map(|works| needs(works, rewrites, vram.is_some(), turns));
+    let (others, all) = lite::ram_use_gb();
+    WhereDto {
+        recommended: pc_test::recommended(&app),
+        card_off: card_is_off(),
+        ram: Memory { both: b.0, cpu: c.0, card: g.0, others: (others - WINDOW).max(0.0), all },
+        vram: vram.map(|(others, all)| Memory { both: b.1, cpu: c.1, card: g.1, others, all }),
+        tones_gb: [IN_RAM[1], ON_CARD[1]],
+        both,
+        cpu,
+        card,
+        testing: pc_test::running(),
+        tried: pc_test::tried(),
+        doing: pc_test::doing(),
+        can_rewrite: rewrites,
     }
 }
 
-/// Frees the loaded model so a hardware-mode switch (GPU/CPU)
-/// takes effect on the next dictation instead of persisting the old engine
-/// for the rest of the session. No process restart: `lite::engine()` already
-/// checks the requested mode against what's loaded and reloads itself when
-/// they differ, so a full `app.restart()` was never doing anything a plain
-/// unload didn't already accomplish — and it raced the single-instance
-/// plugin's OS mutex on Windows badly enough that the "restart" sometimes
-/// silently kept the old (stale) process alive instead.
+/// The speed test as it runs, for the setup.
+#[derive(Serialize)]
+struct SpeedTest {
+    on: pc_test::Place,
+    job: pc_test::Job,
+    /// 0 while the model is being loaded.
+    round: u32,
+    /// How much of the minute was played, 0 to 1.
+    heard: f32,
+    /// The stopwatch, from the minute's end.
+    ms: Option<u32>,
+    text: String,
+}
+
 #[tauri::command]
-fn apply_hardware_mode() {
-    unload_models();
+fn speed_test() -> Option<SpeedTest> {
+    let (on, job) = pc_test::doing()?;
+    let p = live::progress().unwrap_or_default();
+    Some(SpeedTest { on, job, round: p.round, heard: p.heard, ms: p.since.map(|t| t.elapsed().as_millis() as u32), text: p.text })
+}
+
+/// "Run speed test" in Settings.
+#[tauri::command]
+fn test_this_pc(app: tauri::AppHandle) {
+    if model::SPEECH.is_ready() {
+        test_pc(&app, true);
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let quiet_restart = is_quiet_restart();
+    // A crash leaves a line in the log: where, never why, because the reason can quote the text that was being worked on.
+    std::panic::set_hook(Box::new(|p| log::error!("Ivy: crashed at {}", p.location().map(|l| l.to_string()).unwrap_or_default())));
     tauri::Builder::default()
         // Must be the first plugin registered. A second launch (double-
         // clicking the exe/shortcut again, or a stray installer relaunch)
@@ -4178,7 +4088,7 @@ pub fn run() {
                     let is_manual_paste = MANUAL_PASTE_SHORTCUT
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .map_or(false, |u| u == *shortcut);
+                        .is_some_and(|u| u == *shortcut);
                     if is_manual_paste {
                         if pressed {
                             suppress_alt_menu();
@@ -4231,6 +4141,7 @@ pub fn run() {
             retry_transcription,
             set_text_tone,
             warm_rewriter,
+            aim_tone,
             rewrite_model_status,
             download_rewrite_model,
             clear_all_history,
@@ -4241,8 +4152,10 @@ pub fn run() {
             pause_ivy,
             resume_ivy,
             get_pause,
-            get_hardware_status,
-            apply_hardware_mode,
+            where_ivy_runs,
+            speed_test,
+            hold_still,
+            test_this_pc,
             cancel_dictation,
             model_status,
             retry_model_download,
@@ -4274,13 +4187,15 @@ pub fn run() {
             // in the frontend and needs to be seen); every later boot stays
             // hidden per tauri.conf.json's `visible: false`, reachable only
             // via the tray icon or the hotkey.
-            migrate_roaming_data(&app.handle());
-            let first_launch = !settings_path(&app.handle()).exists();
+            migrate_roaming_data(app.handle());
+            put_damaged_aside(app.handle());
+            std::thread::spawn(update::clean_up);
+            let first_launch = !settings_path(app.handle()).exists();
             // Real Windows Run-key launch, not a manual one — see the
             // `--autostart` arg registered with the plugin above.
             let launched_via_autostart =
                 quiet_restart || std::env::args().any(|a| a == "--autostart") || store::launched_by_startup_task();
-            let mut startup_settings = load_settings(&app.handle());
+            let mut startup_settings = load_settings(app.handle());
             // Anything else saved by an older version (e.g. a bare "Space" that would eat the spacebar) goes back
             // to the default, and the fixed held-back paste key is restored.
             if !DICTATION_KEYS.contains(&startup_settings.hotkey.as_str())
@@ -4290,9 +4205,9 @@ pub fn run() {
                     startup_settings.hotkey = DEFAULT_HOTKEY.to_string();
                 }
                 startup_settings.manual_paste_hotkey = "Alt + V".to_string();
-                let _ = write_settings_atomic(&app.handle(), &startup_settings);
+                let _ = write_settings_atomic(app.handle(), &startup_settings);
             }
-            sync_autostart(&app.handle(), startup_settings.launch_at_startup);
+            sync_autostart(app.handle(), startup_settings.launch_at_startup);
             // Registers whatever hotkey the user last saved, not a hardcoded
             // Alt+Space — `parse_hotkey` returning `None` for a corrupt
             // settings value falls back to the real default rather than
@@ -4302,11 +4217,7 @@ pub fn run() {
             } else {
                 let startup_hotkey = parse_hotkey(&startup_settings.hotkey)
                     .unwrap_or_else(|| Shortcut::new(Some(Modifiers::ALT), Code::Space));
-                if let Err(e) = app.global_shortcut().register(startup_hotkey) {
-                    log::error!("Ivy: {} didn't register ({e}) — something else on this PC already has it.", startup_settings.hotkey);
-                    *HOTKEY_PROBLEM.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(describe_register_failure(&startup_settings.hotkey, e));
-                }
+                take_shortcut(app.handle(), &startup_settings.hotkey, startup_hotkey);
             }
             // Same real registration as the dictation hotkey, for the manual-paste binding —
             // `MANUAL_PASTE_SHORTCUT` is what the shared handler compares an
@@ -4315,10 +4226,13 @@ pub fn run() {
                 .unwrap_or_else(|| Shortcut::new(Some(Modifiers::ALT), Code::KeyV));
             if let Err(e) = app.global_shortcut().register(startup_manual_paste_hotkey) {
                 log::error!("Ivy: {} (manual paste) didn't register ({e}) — something else on this PC already has it.", startup_settings.manual_paste_hotkey);
+                register_when_free(app.handle(), startup_manual_paste_hotkey, || true, move |_| {
+                    *MANUAL_PASTE_SHORTCUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(startup_manual_paste_hotkey);
+                });
             } else {
                 *MANUAL_PASTE_SHORTCUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(startup_manual_paste_hotkey);
             }
-            spawn_capsule_window(&app.handle());
+            spawn_capsule_window(app.handle());
 
             // Real, once-per-boot confirmation that Ivy is actually alive
             // in the background — deliberately delayed 90s past launch
@@ -4336,16 +4250,14 @@ pub fn run() {
                     let _ = app_handle_bg.emit("ivy://background-ready", ());
                 });
             }
-            purge_old_history(&app.handle());
-
             // Ivy is designed to keep running for weeks (the main window
             // only ever hides on close, never quits) — a launch-only purge
             // would leave the advertised 2-day retention silently not
             // holding for a machine that sleeps rather than restarts.
             let app_handle_purge = app.handle().clone();
             std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(60 * 60));
                 purge_old_history(&app_handle_purge);
+                std::thread::sleep(std::time::Duration::from_secs(60 * 60));
             });
 
             // Real system tray: the only way to know Ivy is running while
@@ -4386,11 +4298,9 @@ pub fn run() {
                             }
                         }
                         "pause" => {
-                            if is_paused() {
-                                resume_ivy(app.clone());
-                            } else {
-                                let _ = pause_ivy(app.clone(), 60);
-                            }
+                            // Not here, on the window's own thread: freeing the model waits for what it is doing.
+                            let app = app.clone();
+                            std::thread::spawn(move || if is_paused() { resume_ivy(app) } else { drop(pause_ivy(app, 60)) });
                         }
                         "settings" => {
                             show_main_window(app.clone());
@@ -4409,39 +4319,37 @@ pub fn run() {
             let notice_app = app_handle.clone();
             watch_graphics_driver(app_handle.clone());
             gpu_monitor::start_gpu_monitor(
-                move || {
-                    let s = load_settings(&monitor_app);
-                    (s.smart_vram_eviction, s.vram_eviction_threshold, s.hardware_mode == "gpu")
-                },
+                move || choice(&monitor_app) != pc_test::Choice::Cpu || pc_test::needs_card(&monitor_app),
                 move |event| {
-                    // never pull the model out from under a dictation that's recording or starting
-                    let busy = PENDING.lock().unwrap_or_else(|e| e.into_inner()).is_some() || STARTING_DICTATION.load(Ordering::SeqCst);
+                    // never pull the model out from under a dictation that's recording, starting or being written
+                    let busy = is_dictating();
                     match event {
-                        gpu_monitor::Event::Sleep if !busy => {
-                            // Full screen (Yash, 2026-10-06): fully unloaded, Alt+Space goes to the game, no overlay.
-                            unload_models();
-                            set_dictation_key_active(&notice_app, false);
-                            debug_log(&notice_app, "full-screen app in front: asleep (model unloaded, hotkey off)");
-                        }
-                        gpu_monitor::Event::Wake => {
-                            if !is_paused() {
-                                set_dictation_key_active(&notice_app, true);
-                                debug_log(&notice_app, "full screen ended: awake, loading the model again");
-                                prewarm(&notice_app);
-                            }
+                        gpu_monitor::Event::GpuBusy(load, _) if !busy && lite::loaded().map_or(is_paused() || !speech_on_card(&notice_app), |e| e.is_cpu_mode) => {
+                            // Speech isn't on the card (or Ivy is paused), so nothing changes for the next dictation. It does if
+                            // speech has only made way for Grammar or Formal.
+                            rewrite::unload();
+                            debug_log(&notice_app, &format!("GPU busy ({load}%): Grammar and Formal use the processor"));
                         }
                         gpu_monitor::Event::GpuBusy(load, threshold) if !busy => {
                             unload_models();
                             // Silent (Yash, 2026-11-02): an overlay popping up mid-game froze the game, twice. The note
                             // shows on the next Alt+Space instead (handle_hotkey_down).
                             GPU_EVICT_NOTE_PENDING.store(true, Ordering::SeqCst);
-                            debug_log(&notice_app, &format!("GPU busy ({load}% >= {threshold}%): model unloaded silently, CPU on next dictation"));
+                            debug_log(&notice_app, &format!("GPU busy (load {load}%, limit {threshold}%, or its memory is full): model unloaded silently, CPU on next dictation"));
                         }
                         gpu_monitor::Event::GpuFree if !busy => {
                             // A countdown that was never used is moot once the GPU is back.
                             GPU_EVICT_NOTE_PENDING.store(false, Ordering::SeqCst);
                             debug_log(&notice_app, "GPU quiet for 60 s: loading the model back onto the GPU");
                             prewarm(&notice_app);
+                        }
+                        gpu_monitor::Event::Power(on_battery) if !busy => {
+                            debug_log(&notice_app, &format!("charger {}: moving the model", if on_battery { "out" } else { "in" }));
+                            if on_battery || !model::SPEECH.is_ready() {
+                                move_model(&notice_app);
+                            } else {
+                                test_pc(&notice_app, false); // the times from battery don't count now; then it moves
+                            }
                         }
                         _ => return false,
                     }
@@ -4450,21 +4358,22 @@ pub fn run() {
             );
 
             // Downloads the speech model if it isn't here yet (first start after a normal install), then the
-            // background pre-warm so the very first dictation starts instantly. The pre-warm waits out the launch
-            // intro (about 3.5 s): loading the model onto the GPU during it froze the animation for up to 440 ms.
+            // background pre-warm so the very first dictation starts instantly. The window draws itself first: loading
+            // the model onto the GPU freezes the picture for up to 440 ms.
             // The file check runs here, before the window loads, so the window never shows a download by guess.
-            let model_dir = models_dir(&app.handle()).join("ivy-lite");
+            let model_dir = models_dir(app.handle()).join("ivy-lite");
             model::SPEECH.check(&model_dir);
-            model::REWRITE.check(&rewrite_dir(&app.handle()));
+            model::REWRITE.check(&rewrite_dir(app.handle()));
             let warm_app = app.handle().clone();
             std::thread::spawn(move || {
                 if model::SPEECH.is_ready() {
-                    std::thread::sleep(std::time::Duration::from_secs(4));
+                    std::thread::sleep(std::time::Duration::from_secs(1));
                 }
                 model::SPEECH.ensure(&warm_app, model_dir, model_ready);
             });
 
             if let Some(window) = app.get_webview_window("main") {
+                forget_typed_words(&window);
                 // Windows rounds the window itself, so the app's box fills it edge to edge: the page's own
                 // rounded corners left black triangles at the corners (Yash, 2026-10-06).
                 if let Ok(hwnd) = window.hwnd() {
@@ -4502,13 +4411,33 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| {
-            let _ = (app, event);
+            if let tauri::RunEvent::Exit = event {
+                pc_test::leaving(app);
+            }
         });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What Settings says each choice takes, against magnet/memory.py on an RTX 4060 with 8 GB (2026-12-27).
+    #[test]
+    fn every_choice_says_what_it_takes() {
+        use pc_test::Place::{Card, Chip};
+        let takes = |words, tones, rewrites, own| {
+            let (ram, card) = needs(&[Work { on: words, ms: None }, Work { on: tones, ms: None }], rewrites, own, false);
+            ((ram * 10.0).round() / 10.0, (card * 10.0).round() / 10.0)
+        };
+        assert_eq!(takes(Chip, Card, true, true), (3.6, 3.0)); // both
+        assert_eq!(takes(Chip, Chip, true, true), (6.6, 0.0)); // processor
+        assert_eq!(takes(Card, Chip, true, true), (3.8, 3.3)); // graphics card with a slow drive
+        let turns = needs(&[Work { on: Card, ms: None }, Work { on: Card, ms: None }], true, true, true);
+        assert_eq!(((turns.0 * 10.0).round() / 10.0, turns.1), (0.5, 3.3)); // graphics card, one after the other
+        assert_eq!(takes(Card, Card, true, true), (0.5, 6.3)); // graphics card
+        assert_eq!(takes(Chip, Card, false, true), (3.3, 0.0)); // Grammar and Formal not downloaded
+        assert_eq!(takes(Card, Chip, false, false), (3.8, 0.0)); // graphics inside the processor use the PC's memory
+    }
 
     #[test]
     fn restarts_after_a_driver_update_or_gpu_failure() {
@@ -4546,36 +4475,33 @@ mod tests {
     }
 
     #[test]
-    fn snippets_replace_the_trigger_anywhere_as_whole_words() {
-        let snips = vec![
-            Snippet { trigger: "my email".into(), text: "yash@example.com".into() },
-            Snippet { trigger: "My email address".into(), text: "work@example.com".into() },
-        ];
-        // The whole dictation is the trigger: exactly the saved text, no full stop.
-        assert_eq!(apply_snippets("My email.", &snips), "yash@example.com");
-        assert_eq!(apply_snippets("  my EMAIL ", &snips), "yash@example.com");
-        // Inside a sentence, the punctuation around it is kept.
-        assert_eq!(apply_snippets("Can you send that to my email?", &snips), "Can you send that to yash@example.com?");
-        assert_eq!(apply_snippets("My email, please.", &snips), "yash@example.com, please.");
-        // Longest trigger wins.
-        assert_eq!(apply_snippets("Use my email address here.", &snips), "Use work@example.com here.");
-        // Whole words only; everything else is untouched.
-        assert_eq!(apply_snippets("Check my emails.", &snips), "Check my emails.");
-        assert_eq!(apply_snippets("", &snips), "");
-        assert_eq!(apply_snippets("Héllo my email, ok", &snips), "Héllo yash@example.com, ok");
-    }
-
-    #[test]
     fn test_validate_settings_valid() {
         let mut settings = SettingsConfig::default();
         settings.hotkey = "Alt + Space".to_string();
-        settings.hardware_mode = "gpu".to_string();
+        settings.hardware_mode = "card".to_string();
         assert!(validate_settings(&settings).is_ok());
         settings.hotkey = "Ctrl + Shift".to_string();
         assert!(validate_settings(&settings).is_ok());
         // only the two offered keys (a bare "Space" saved by an old picker would eat the spacebar)
         settings.hotkey = "Space".to_string();
         assert!(validate_settings(&settings).is_err());
+    }
+
+    /// What a power cut, a text editor, an older or a newer Ivy may leave behind.
+    #[test]
+    fn odd_files_are_read_as_far_as_they_can_be() {
+        let file = std::env::temp_dir().join(format!("ivy-test-{}.json", std::process::id()));
+        let read = |json: &[u8]| {
+            fs::write(&file, json).unwrap();
+            load_json::<UserStats>(&file)
+        };
+        assert_eq!(read(b"{\"totalWords\": 48211}").total_words, 48211); // the other fields came later
+        assert_eq!(read(b"\xef\xbb\xbf{\"totalWords\": 7, \"somethingNew\": [1]}").total_words, 7);
+        for damaged in [&b""[..], &[0; 300], b"{\"totalWords\": 48", b"[]", b"\xff\xfe"] {
+            assert_eq!(read(damaged), UserStats::default());
+        }
+        fs::remove_file(&file).unwrap();
+        assert_eq!(load_json::<UserStats>(&file), UserStats::default());
     }
 
     #[test]
@@ -4594,141 +4520,69 @@ mod tests {
         assert!(check_rate_limit(&ts, 50).is_err());
     }
 
+    /// A button whose command its window may not use does nothing, and only in the finished program.
     #[test]
-    fn personal_dictionary_corrects_every_occurrence_of_a_phrase() {
-        let dictionary = vec!["New York".to_string()];
-        let text = "flying to new york then back from new york tomorrow";
-        let corrected = apply_personal_dictionary(text, &dictionary);
-        assert_eq!(
-            corrected.matches("New York").count(),
-            2,
-            "every spoken repeat of a taught phrase should be corrected, got {corrected:?}"
-        );
-    }
-
-    // Regression test for a real bug: the phrase-replacement offset was
-    // computed from a *separately lowercased* copy of the text and then
-    // reused against the original string — safe for plain ASCII, but a
-    // handful of Unicode characters (Turkish İ here) expand when lowercased,
-    // which used to shift every later byte offset and could panic
-    // `replace_range` for landing mid-character. The only claim this test
-    // makes is that it returns instead of panicking either way; an offset
-    // that no longer verifiably lines up is meant to be skipped, not forced.
-    #[test]
-    fn personal_dictionary_phrase_replace_does_not_panic_on_unicode_that_changes_length_when_lowercased() {
-        let dictionary = vec!["new york".to_string()];
-        let text = "İstanbul — we are flying to New York tomorrow";
-        let _ = apply_personal_dictionary(text, &dictionary);
-    }
-
-    #[test]
-    fn test_phonetic_code_sound_alikes() {
-        // "lattice" vs "lattes": exact phonetic match
-        assert_eq!(phonetic_code("lattice"), phonetic_code("lattes"));
-        // "lettuce" vs "lattes": must NOT match because first vowel differs ('e' vs 'a')
-        assert_ne!(phonetic_code("lettuce"), phonetic_code("lattes"));
-        // "vendor" vs "wender": exact phonetic match (v/w collapsed)
-        assert_eq!(phonetic_code("vendor"), phonetic_code("wender"));
-        // "crochetant" vs "croissant": near phonetic match (phonetic edit distance <= 1)
-        assert!(levenshtein(&phonetic_code("crochetant"), &phonetic_code("croissant")) <= 1);
+    fn every_window_may_do_what_it_does() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |p: &str| fs::read_to_string(root.join(p)).unwrap();
+        let between = |s: &str, from: &str| s.split_once(from).unwrap().1.split_once(']').unwrap().0.to_string();
+        let names = |list: String| list.split(',').map(|c| c.trim().rsplit("::").next().unwrap().trim_matches('"').to_string()).filter(|c| !c.is_empty()).collect::<Vec<_>>();
+        let commands = names(between(&read("src/lib.rs"), "generate_handler!["));
+        assert_eq!(commands, names(between(&read("build.rs"), "&[&str] = &[")));
+        let (mut overlay, mut main) = (String::new(), String::new());
+        let mut folders = vec![root.join("../src")];
+        while let Some(folder) = folders.pop() {
+            for file in fs::read_dir(folder).unwrap().flatten() {
+                let name = file.file_name().to_string_lossy().to_string();
+                if file.path().is_dir() {
+                    folders.push(file.path());
+                } else if name.ends_with(".ts") || name.ends_with(".tsx") {
+                    let to = if ["CapsuleWindow.tsx", "FloatingCapsule.tsx"].contains(&name.as_str()) { &mut overlay } else { &mut main };
+                    to.push_str(&fs::read_to_string(file.path()).unwrap());
+                }
+            }
+        }
+        for (window, code) in [("capsule", overlay), ("main", main)] {
+            let may = read(&format!("capabilities/{window}.json"));
+            for c in &commands {
+                let does = code.contains(&format!("'{c}'"));
+                assert_eq!(may.contains(&format!("\"allow-{}\"", c.replace('_', "-"))), does, "{window}: {c}");
+            }
+        }
     }
 
     #[test]
-    fn test_personal_dictionary_phonetic_matching() {
-        // 1. "crochetant" -> "croissant"
-        let dict = vec!["croissant".to_string()];
-        assert_eq!(
-            apply_personal_dictionary("I would like a crochetant please.", &dict),
-            "I would like a croissant please."
-        );
-
-        // 2. "lattice" -> "lattes"
-        let dict = vec!["lattes".to_string()];
-        assert_eq!(
-            apply_personal_dictionary("two iced lattice to go", &dict),
-            "two iced lattes to go"
-        );
-
-        // 3. Factual "lettuce" must NOT be overwritten with "lattes"
-        assert_eq!(
-            apply_personal_dictionary("extra lettuce on my burger", &dict),
-            "extra lettuce on my burger"
-        );
+    fn names_a_program_by_its_number() {
+        let own = std::env::current_exe().unwrap();
+        assert_eq!(exe_name_for_pid(std::process::id()), own.file_name().unwrap().to_string_lossy());
+        let mut desktop = 0;
+        unsafe { GetWindowThreadProcessId(windows::Win32::UI::WindowsAndMessaging::GetShellWindow(), Some(&mut desktop)) };
+        if desktop != 0 {
+            assert!(exe_name_for_pid(desktop).eq_ignore_ascii_case("explorer.exe"));
+        }
+        assert_eq!(exe_name_for_pid(0), "");
     }
 
     #[test]
-    fn test_personal_dictionary_domain_and_glued_words() {
-        // "thewender.com" -> "the vendor.com"
-        let dict = vec!["the vendor.com".to_string()];
-        assert_eq!(
-            apply_personal_dictionary("please check out thewender.com for details", &dict),
-            "please check out the vendor.com for details"
-        );
-
-        // "the wender.com" -> "the vendor.com"
-        assert_eq!(
-            apply_personal_dictionary("visit the wender.com today", &dict),
-            "visit the vendor.com today"
-        );
-
-        // "thewender.com" with spaceless dictionary entry -> "thevendor.com"
-        let dict_compact = vec!["thevendor.com".to_string()];
-        assert_eq!(
-            apply_personal_dictionary("please visit thewender.com", &dict_compact),
-            "please visit thevendor.com"
-        );
+    fn wiping_overwrites_the_very_same_file() {
+        let path = std::env::temp_dir().join(format!("ivy-wipe-{}", std::process::id()));
+        fs::write(&path, "my secret words").unwrap();
+        let mut same = fs::File::open(&path).unwrap(); // still reads it after it is deleted
+        wipe_file(&path);
+        let mut left = Vec::new();
+        std::io::Read::read_to_end(&mut same, &mut left).unwrap();
+        assert_eq!(left, [0; 15]);
+        assert!(!path.exists());
     }
 
     #[test]
-    fn test_personal_dictionary_casing_preservation() {
-        let dict = vec!["croissant".to_string(), "PostgreSQL".to_string()];
-        // Capitalized sentence start
-        assert_eq!(
-            apply_personal_dictionary("Crochetant is delicious.", &dict),
-            "Croissant is delicious."
-        );
-        // Preserves internal casing of technical terms
-        assert_eq!(
-            apply_personal_dictionary("connect to postgresql database", &dict),
-            "connect to PostgreSQL database"
-        );
-    }
-
-    #[test]
-    fn test_common_words_sorted() {
-        assert!(is_common_english_word("about"));
-        assert!(is_common_english_word("have"));
-        assert!(is_common_english_word("your"));
-        assert!(!is_common_english_word("ivy"));
-        assert!(!is_common_english_word("croissant"));
-    }
-
-    #[test]
-    fn test_task6_bug_a_ive_not_replaced_by_ivy() {
-        let dict = vec!["IVY".to_string(), "Notion".to_string()];
-        // "I've" with dictionary ["IVY"] must stay "I've"
-        assert_eq!(
-            apply_personal_dictionary("I've contacted support twice", &dict),
-            "I've contacted support twice"
-        );
-        assert_eq!(
-            apply_personal_dictionary("I've booked 40 rooms", &dict),
-            "I've booked 40 rooms"
-        );
-        // Curly apostrophe contraction also stays "I’ve"
-        assert_eq!(
-            apply_personal_dictionary("I’ve contacted support twice", &dict),
-            "I’ve contacted support twice"
-        );
-        // Exact term "ivy" becomes "IVY"
-        assert_eq!(
-            apply_personal_dictionary("ivy is climbing the wall", &dict),
-            "IVY is climbing the wall"
-        );
-        assert_eq!(
-            apply_personal_dictionary("I love ivy plants", &dict),
-            "I love IVY plants"
-        );
+    fn dates_read_as_before() {
+        assert_eq!(format_timestamp(i64::MAX), "");
+        let now = now_ms() as i64;
+        let today = format_timestamp(now);
+        assert!(today.starts_with("Today, ") && (today.ends_with("AM") || today.ends_with("PM")) && !today.contains(", 0"), "{today}");
+        let earlier = format_timestamp(now - 40 * 86_400_000);
+        assert!(!earlier.starts_with("Today") && earlier.split(", ").count() == 2 && !earlier.contains(" 0"), "{earlier}");
     }
 }
 

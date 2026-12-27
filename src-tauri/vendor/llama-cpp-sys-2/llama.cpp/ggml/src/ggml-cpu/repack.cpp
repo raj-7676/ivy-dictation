@@ -18,6 +18,10 @@
 
 #include "repack.h"
 
+#include <atomic> // IVY PATCH
+#include <thread>
+#include <vector>
+
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Woverlength-strings"
 #endif
@@ -3477,6 +3481,46 @@ static int repack_q4_0_to_q4_0_8_bl(struct ggml_tensor * t, int interleave_block
     GGML_UNUSED(data_size);
 }
 
+// IVY PATCH, from llama.cpp pull request 30036: Q8_0 rows -> VNNI panels of 8 rows (see repack.h), as many bytes as before
+static void pack_q8_0_vnni(const block_q8_0 * src, block<8, 8> * dst, int64_t nblocks) {
+    for (int64_t x = 0; x < nblocks; x++) {
+        block<8, 8> out;
+        for (int n = 0; n < 8; n++) {
+            const block_q8_0 & in = src[x + n * nblocks];
+            out.d[n]              = in.d;
+            for (int g = 0; g < 8; g++) {
+                for (int j = 0; j < 4; j++) {
+                    out.qs[32 * g + 4 * n + j] = (int8_t) ((uint8_t) in.qs[4 * g + j] ^ 0x80);
+                }
+            }
+        }
+        dst[x] = out;
+    }
+}
+
+
+static int repack_q8_0_to_q8_0_vnni(struct ggml_tensor * t, const void * GGML_RESTRICT data, size_t data_size) {
+    constexpr int NR = 8;
+    GGML_ASSERT(t->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(data_size == ggml_nbytes(t));
+
+    const int64_t nrow    = ggml_nrows(t);
+    const int64_t nblocks = t->ne[0] / QK8_0;
+
+    if (nrow % NR != 0 || t->ne[0] % QK8_0 != 0) {
+        return -1;
+    }
+
+    block<8, NR> *     dst = (block<8, NR> *) t->data;
+    const block_q8_0 * src = (const block_q8_0 *) data;
+
+    for (int64_t b = 0; b < nrow; b += NR) {
+        pack_q8_0_vnni(src, dst, nblocks);
+        dst += nblocks;
+        src += NR * nblocks;
+    }
+    return 0;
+}
 static int repack_q8_0_to_q8_0_4_bl(struct ggml_tensor *       t,
                                     int                        interleave_block,
                                     const void * GGML_RESTRICT data,
@@ -4523,6 +4567,146 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
     }
 };
 
+// IVY PATCH, from llama.cpp pull request 30036: Q8_0 weights in the VNNI layout (see repack.h), for 2-D weights and GGML_OP_MUL_MAT.
+class tensor_traits_q8_vnni : public tensor_traits_base {
+    static constexpr int NR = 8;
+
+    static size_t aux_row_bytes(int64_t k) { return (size_t) (k / QK8_0) * 8; }
+
+    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+        if (op->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+        const int64_t ne10  = op->src[1]->ne[0];
+        const int64_t nrows = ggml_nrows(op->src[1]);
+        size                = (size_t) nrows * (ggml_row_size(GGML_TYPE_Q8_0, ne10) + aux_row_bytes(ne10)) + 64;
+        return true;
+    }
+
+    bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+        if (op->op != GGML_OP_MUL_MAT) {
+            return false;
+        }
+        forward_mul_mat(params, op);
+        return true;
+    }
+
+    int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
+        return repack_q8_0_to_q8_0_vnni(t, data, data_size);
+    }
+
+    void forward_mul_mat(ggml_compute_params * params, ggml_tensor * op) {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        ggml_tensor *       dst  = op;
+
+        GGML_TENSOR_BINARY_OP_LOCALS
+
+        const int ith = params->ith;
+        const int nth = params->nth;
+
+        GGML_ASSERT(ne0 == ne01);
+        GGML_ASSERT(ne1 == ne11);
+        GGML_ASSERT(ne2 == ne12);
+        GGML_ASSERT(ne3 == ne13);
+        GGML_ASSERT(nb0 == sizeof(float));
+        GGML_ASSERT(ne03 == 1 && ne13 == 1 && ne3 == 1);
+        GGML_ASSERT(src1->type == GGML_TYPE_F32);
+        GGML_ASSERT(ggml_n_dims(src0) == 2);
+        GGML_ASSERT(ne00 % QK8_0 == 0 && ne01 % NR == 0);  // QK4_0 == QK8_0
+
+        const size_t  nbw1   = ggml_row_size(GGML_TYPE_Q8_0, ne10);
+        const size_t  nba1   = aux_row_bytes(ne10);
+        const int64_t nrows1 = ne11 * ne12;
+
+        char * wdata = (char *) params->wdata;
+        char * waux  = (char *) GGML_PAD((uintptr_t) (wdata + nrows1 * nbw1), 64);
+        GGML_ASSERT(waux + nrows1 * nba1 <= wdata + params->wsize);
+
+        const ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+
+        // Both phases go through the threadpool chunk counter: [0, nq) are 8-row activation quantization
+        // chunks, [nq, nq + nc) are output-column chunks; a thread crosses the barrier exactly once.
+        const int64_t qchunk = 8;
+        const int64_t nq     = (nrows1 + qchunk - 1) / qchunk;
+
+        const int64_t nr0     = ne01;
+        int64_t       nchunk0 = MIN((nr0 + 2 * NR - 1) / (2 * NR), (int64_t) nth * 16);
+        nchunk0               = MAX(nchunk0, (int64_t) 1);
+        const int64_t dr0     = GGML_PAD((nr0 + nchunk0 - 1) / nchunk0, 2 * NR);
+        nchunk0               = (nr0 + dr0 - 1) / dr0;
+        const int64_t nc      = nchunk0 * ne12;
+
+        if (ith == 0) {
+            ggml_threadpool_chunk_set(params->threadpool, nth);
+        }
+        ggml_barrier(params->threadpool);
+
+        bool    crossed = false;
+        int64_t c       = ith;
+        while (c < nq + nc) {
+            if (c < nq) {
+                const int64_t r1 = MIN((c + 1) * qchunk, nrows1);
+                for (int64_t ir = c * qchunk; ir < r1; ir++) {
+                    const int64_t i12 = ir / ne11;
+                    const int64_t i11 = ir - i12 * ne11;
+                    const float * src = (const float *) ((const char *) src1->data + i11 * nb11 + i12 * nb12);
+                    from_float(src, wdata + ir * nbw1, ne10);
+                    ggml_q8_0_vnni_comp(wdata + ir * nbw1, waux + ir * nba1, ne10);
+                }
+            } else {
+                if (!crossed) {
+                    ggml_barrier(params->threadpool);
+                    crossed = true;
+                }
+                const int64_t cc  = c - nq;
+                const int64_t c0  = cc % nchunk0;
+                const int64_t i12 = cc / nchunk0;
+                const int64_t s0  = c0 * dr0;
+                const int64_t e0  = MIN(s0 + dr0, nr0);
+                if (s0 < e0) {
+                    ggml_gemm_q8_0_8x4_q8_0((int) ne00, (float *) ((char *) dst->data + i12 * nb2) + s0, nb1 / nb0,
+                                        (const char *) src0->data + s0 * ggml_row_size(GGML_TYPE_Q8_0, ne00), wdata + i12 * ne11 * nbw1,
+                                        waux + i12 * ne11 * nba1, (int) ne11, (int) (e0 - s0));
+                }
+            }
+            c = ggml_threadpool_chunk_add(params->threadpool, 1);
+        }
+        if (!crossed) {
+            ggml_barrier(params->threadpool);
+        }
+    }
+};
+
+// IVY PATCH: 6-bit weights, which have no fast path on x86, get 8 bits while loading and then use the one above. The text model
+// for Grammar and Formal has a third of its layers in 6 bits, and they took 2.6x as long as those in 4 bits. Costs 155 MB there.
+class tensor_traits_q6_as_q8 : public tensor_traits_q8_vnni {
+    int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
+        GGML_ASSERT(t->type == GGML_TYPE_Q6_K && data_size == ggml_nbytes(t));
+        const int64_t nk = t->ne[0], rows = ggml_nrows(t), group = 8;
+        const size_t  in = ggml_row_size(GGML_TYPE_Q6_K, nk), out = ggml_row_size(GGML_TYPE_Q8_0, nk);
+        const auto    to_float   = ggml_get_type_traits(GGML_TYPE_Q6_K)->to_float;
+        const auto    from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+        std::atomic<int64_t> next{ 0 };
+        auto work = [&] {
+            std::vector<float>   wide(nk);
+            std::vector<uint8_t> eight(out * group);
+            for (int64_t r; (r = next.fetch_add(group)) < rows;) {
+                for (int64_t i = 0; i < group; i++) {
+                    to_float((const char *) data + (r + i) * in, wide.data(), nk);
+                    from_float(wide.data(), eight.data() + i * out, nk);
+                }
+                pack_q8_0_vnni((const block_q8_0 *) eight.data(), (block<8, 8> *) ((char *) t->data + r * out), nk / QK8_0);
+            }
+        };
+        std::vector<std::thread> others(MIN(7u, MAX(1u, std::thread::hardware_concurrency()) - 1));
+        for (auto & o : others) o = std::thread(work);
+        work();
+        for (auto & o : others) o.join();
+        return 0;
+    }
+};
+
 }  // namespace ggml::cpu::repack
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
@@ -4557,6 +4741,8 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     // instance for Q8_0
     static const ggml::cpu::repack::tensor_traits<block_q8_0, 4, 4, GGML_TYPE_Q8_0> q8_0_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_q8_0, 8, 4, GGML_TYPE_Q8_0> q8_0_4x8_q8_0;
+    static const ggml::cpu::repack::tensor_traits_q8_vnni q8_0_8x4_q8_0;
+    static const ggml::cpu::repack::tensor_traits_q6_as_q8 q6_K_as_q8_0; // IVY PATCH
 
     // instances for RISC-V
     //
@@ -4653,6 +4839,10 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             }
         }
     } else if (cur->type == GGML_TYPE_Q6_K) {
+        // IVY PATCH. Not the table of words: it is most of the bytes, and shared with the file while it stays as it is.
+        if (ggml_ivy_vnni() && cur->ne[1] % 8 == 0 && cur->ne[1] < 65536 && cur->ne[2] == 1 && cur->ne[3] == 1) {
+            return &q6_K_as_q8_0;
+        }
         if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
             if (cur->ne[1] % 8 == 0) {
                 return &q6_K_8x8_q8_K;
@@ -4697,6 +4887,9 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             }
         }
     } else if (cur->type == GGML_TYPE_Q8_0) {
+        if (ggml_ivy_vnni() && cur->ne[1] % 8 == 0 && cur->ne[2] == 1 && cur->ne[3] == 1) {
+            return &q8_0_8x4_q8_0;
+        }
         if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
             if (cur->ne[1] % 4 == 0) {
                 return &q8_0_4x8_q8_0;
@@ -4769,6 +4962,14 @@ static size_t ggml_backend_cpu_repack_buffer_type_get_alignment(ggml_backend_buf
     GGML_UNUSED(buft);
 }
 
+// IVY PATCH: 6-bit weights that become 8-bit ones need more room than in the file (tensor_traits_q6_as_q8).
+static size_t ggml_backend_cpu_repack_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * t) {
+    const bool wider = t->type == GGML_TYPE_Q6_K && ggml_ivy_vnni() && ggml_repack_get_optimal_repack_type(t);
+    return wider ? ggml_nrows(t) * ggml_row_size(GGML_TYPE_Q8_0, t->ne[0]) : ggml_nbytes(t);
+
+    GGML_UNUSED(buft);
+}
+
 namespace ggml::cpu::repack {
 class extra_buffer_type : ggml::cpu::extra_buffer_type {
     bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
@@ -4825,7 +5026,7 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
                            /* .alloc_buffer     = */ ggml_backend_cpu_repack_buffer_type_alloc_buffer,
                            /* .get_alignment    = */ ggml_backend_cpu_repack_buffer_type_get_alignment,
                            /* .get_max_size     = */ nullptr,  // defaults to SIZE_MAX
-                           /* .get_alloc_size   = */ nullptr,  // defaults to ggml_nbytes
+                           /* .get_alloc_size   = */ ggml_backend_cpu_repack_buffer_type_get_alloc_size, // IVY PATCH
                            /* .is_host          = */ nullptr,
                            },
         /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),

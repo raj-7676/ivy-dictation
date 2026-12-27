@@ -4,9 +4,8 @@
 fn main() {
   // WebView2 is Chromium-based and enforces the same autoplay policy as
   // any Chrome tab: AudioContext stays silent until a real user gesture
-  // happens. The launch intro plays its sound the instant the window
-  // opens, before any gesture is possible, so it was silently dead every
-  // launch. Must be set before the webview is created.
+  // happens. The capsule plays its start and done sounds (audioFeedback.ts)
+  // and is never clicked. Must be set before the webview is created.
   // The other switches stop WebView2's own background traffic to Microsoft (experiment configs,
   // component updates, connection telemetry): Ivy's window only ever shows local content.
   // Switches already set by whoever launched Ivy are kept after these (the UI test run adds

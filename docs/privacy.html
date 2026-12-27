@@ -7,9 +7,7 @@
   <meta name="description" content="Ivy runs entirely on your computer. It has no account, no analytics and no servers, and your voice never leaves your PC.">
   <meta name="theme-color" content="#0a080e">
   <link rel="icon" href="ivy-mark.svg" type="image/svg+xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Syne:wght@800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="fonts/fonts.css">
   <style>
     :root { --bg: #0a080e; --line: rgba(255,255,255,0.08); --text: #efedf2; --muted: #a29dab; --accent: #ff6b00; }
     * { box-sizing: border-box; }
@@ -63,7 +61,7 @@
     <h2>Internet use</h2>
     <ul>
       <li><strong>Microsoft Store version:</strong> the speech model is installed with the app, so Ivy works without ever going online. The Microsoft Store handles updates.</li>
-      <li><strong>Version from GitHub:</strong> on first start Ivy downloads its speech model from Ivy's GitHub releases. After that it goes online only if you press <strong>Check for updates</strong> in Settings, which asks GitHub for the latest version number. GitHub sees a normal web request from your computer, as with any download. Ivy sends nothing about you.</li>
+      <li><strong>Version from GitHub:</strong> on first start Ivy downloads its speech model from Ivy's GitHub releases. After that it goes online only if that model is lost or damaged and has to come again, or if you press <strong>Check for updates</strong> in Settings, which asks GitHub for the latest version number. GitHub sees a normal web request from your computer, as with any download. Ivy sends nothing about you.</li>
       <li><strong>Grammar and Formal (both versions):</strong> only if you press <strong>Download</strong> for it, Ivy fetches that second model once from Ivy's page on Hugging Face. Hugging Face sees a normal web request, as with any download. Your text is never sent: Grammar and Formal run on your own computer.</li>
     </ul>
 

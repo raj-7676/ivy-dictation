@@ -34,7 +34,7 @@ pub fn apply(text: &str) -> String {
                 continue;
             }
             // S2: ", like," / ", you know," (the comma on the previous word is dropped too)
-            let prev_comma = out.last().map_or(false, |p| p.ends_with(','));
+            let prev_comma = out.last().is_some_and(|p| p.ends_with(','));
             if prev_comma && lower == "like" && r == "," && l.is_empty() {
                 out.last_mut().unwrap().pop();
                 i += 1;
@@ -60,7 +60,7 @@ pub fn apply(text: &str) -> String {
 
 /// "Gonna" -> "Going to", "gonna" -> "going to"; "I'm" keeps its capital I either way.
 fn match_case(original: &str, replacement: &str) -> String {
-    if original.chars().next().map_or(false, |c| c.is_uppercase()) {
+    if original.chars().next().is_some_and(|c| c.is_uppercase()) {
         cap_first(replacement)
     } else {
         replacement.to_string()

@@ -19,9 +19,8 @@ export const INITIAL_SETTINGS: SettingsConfig = {
   // read as too see-through at that level against a busy wallpaper.
   glassOpacity: 90,
   glassBlur: 40,
-  hardwareMode: 'gpu',
-  smartVramEviction: true,
-  vramEvictionThreshold: 80,
+  hardwareMode: 'auto',
+  grammarAndFormal: true,
   launchAtStartup: true,
   // One-handed, verified clear of every major overlay's real default
   // (Nvidia GeForce Experience: Alt+Z, AMD Adrenalin: Alt+R, Discord:

@@ -75,9 +75,7 @@ pub fn launched_by_startup_task() -> bool {
     use windows::ApplicationModel::Activation::ActivationKind;
     use windows::ApplicationModel::AppInstance;
     is_packaged()
-        && AppInstance::GetActivatedEventArgs()
-            .and_then(|a| a.Kind())
-            .map_or(false, |k| k == ActivationKind::StartupTask)
+        && AppInstance::GetActivatedEventArgs().and_then(|a| a.Kind()) == Ok(ActivationKind::StartupTask)
 }
 
 /// Ivy Dictation's Store ID (Partner Center, reserved 2026-10-17).

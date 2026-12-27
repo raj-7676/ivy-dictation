@@ -10,7 +10,7 @@ const PAD = 14; // room round a control for honey that swings past its place
 const PLAIN = '#ff9220'; // instead of honey, without a graphics card
 
 /** Honey on a canvas. `scene` gets the canvas size and says how it lies; it is asked again when `deps` change. */
-export function useHoney(scene: (w: number, h: number) => HoneyScene | null, deps: React.DependencyList, options?: HoneyOptions) {
+function useHoney(scene: (w: number, h: number) => HoneyScene | null, deps: React.DependencyList, options?: HoneyOptions) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const honey = useRef<Honey | null>(null);
   const [drawn, setDrawn] = useState(true);

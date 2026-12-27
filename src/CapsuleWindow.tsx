@@ -24,6 +24,7 @@ export default function CapsuleWindow() {
   const [writing, setWriting] = useState<TextTone | null>(null);
   const wanted = useRef<TextTone | null>(null);
   const held = useRef(false);
+  const aim = useRef(0);
   // Everything still to come for what is on screen. Whatever takes over the overlay clears all of it first.
   const timers = useRef<number[]>([]);
   const clear = () => timers.current.splice(0).forEach((t) => clearTimeout(t));
@@ -169,7 +170,6 @@ export default function CapsuleWindow() {
       setTone('original');
       setWriting(null);
       wanted.current = null;
-      setMode(e.payload.success ? 'pasted' : 'failed');
       if (e.payload.success) audioFeedback.playSuccessChime();
       // A real session to retry against gets more time on screen than a
       // plain "didn't hear anything" with nothing to retry. The held-back
@@ -178,17 +178,13 @@ export default function CapsuleWindow() {
       // a paste that already happened, so a quick glance isn't enough.
       const delay = !e.payload.success
         ? e.payload.sessionId ? 7000 : 2500
-        : e.payload.pasted ? 1600 : 3000;
-      // Original | Grammar | Formal, only after a real paste: never for held-back text or a failed dictation.
-      if (e.payload.success && e.payload.rewritable) {
-        later(() => {
-          held.current = false;
-          setMode('tone');
-          later(goIdle, 7000);
-        }, delay);
-      } else {
-        later(goIdle, delay);
-      }
+        : e.payload.pasted ? 900 : 3000;
+      // "Pasted" with Original | Grammar | Formal below it, only after a real paste: never for held-back text or a
+      // failed dictation.
+      const slider = e.payload.success && e.payload.rewritable;
+      held.current = false;
+      setMode(slider ? 'tone' : e.payload.success ? 'pasted' : 'failed');
+      later(goIdle, slider ? 3000 : delay);
     });
     return () => {
       unlistenDown.then((f) => f());
@@ -232,11 +228,12 @@ export default function CapsuleWindow() {
     void invoke('cancel_dictation');
   };
 
-  // The slider closes by itself, but not while the pointer is on it or a version is being written.
+  // The slider closes by itself, soon (Yash, 2026-12-26: 7 seconds were "absolutely annoying"), but not while the pointer is
+  // on it or a version is being written.
   const stay = () => {
     if (shown.current !== 'tone') return;
     clear();
-    if (!held.current && !wanted.current) later(goIdle, 7000);
+    if (!held.current && !wanted.current) later(goIdle, 1200);
   };
 
   // Rewrites the text that was just pasted, in place. "Original" puts the spoken words back. Changing your mind while
@@ -297,6 +294,11 @@ export default function CapsuleWindow() {
         held.current = on;
         stay();
         if (on) void invoke('warm_rewriter');
+      }}
+      onAim={(over) => {
+        window.clearTimeout(aim.current);
+        // Passing over a tone on the way to another one doesn't start it.
+        aim.current = window.setTimeout(() => invoke('aim_tone', { id: sessionId ?? '', tone: over }), over ? 120 : 0);
       }}
     />
   );

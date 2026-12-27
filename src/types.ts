@@ -13,9 +13,7 @@ export interface DictationSession {
   audioDuration: number;
   /** Absolute path to the saved recording, or "" if none was kept. */
   audioPath: string;
-  /** Short auto-generated title, filled in by a background pass after the
-   *  dictation has already pasted. Absent until that finishes — fall back
-   *  to `preview` as the row headline until it does. */
+  /** Its first words. Absent for a short one: `preview` is enough then. */
   title?: string;
 }
 
@@ -26,21 +24,9 @@ export type CapsuleMode = 'idle' | 'recording' | 'transcribing' | 'pasted' | 'fa
 /** The versions of a dictation the overlay's slider switches between, right after a paste. */
 export type TextTone = 'original' | 'grammar' | 'formal';
 
-export type HardwareMode = 'gpu' | 'cpu';
-
-export interface HardwareStatus {
-  activeEngine: 'gpu' | 'cpu' | 'evicted';
-  configuredMode: HardwareMode;
-  gpuName: string;
-  gpuUsagePercent: number;
-  vramUsedMb: number;
-  vramTotalMb: number;
-  isEvicted: boolean;
-  /** True when the machine is genuinely running on battery (AC unplugged),
-   *  read from Windows' own power status — not a guess. Dictation forces
-   *  CPU whenever this is true, regardless of the configured mode. */
-  onBattery: boolean;
-}
+/** Where Ivy runs. Both: words on the processor, Grammar and Formal on the graphics card. Auto: the user hasn't chosen, so Ivy
+ *  goes by what it measured on this PC. */
+export type HardwareMode = 'auto' | 'both' | 'cpu' | 'card';
 
 export interface SettingsConfig {
   hotkey: string;
@@ -55,12 +41,9 @@ export interface SettingsConfig {
   glassOpacity: number;
   /** Main window backdrop blur, 12-50 (px). */
   glassBlur: number;
-  /** Where Ivy's lite model runs: GPU (graphics card, through Vulkan) or CPU (any PC; no graphics memory). */
   hardwareMode: HardwareMode;
-  /** Automatically unload models from VRAM when GPU usage >= threshold (e.g. gaming). */
-  smartVramEviction: boolean;
-  /** GPU utilization threshold (percentage, e.g. 90) to trigger eviction. */
-  vramEvictionThreshold: number;
+  /** The slider after each paste. Off: Ivy only turns speech into text. */
+  grammarAndFormal: boolean;
   /** Register Ivy to launch in the background at Windows sign-in (real
    *  registry Run-key entry via the OS, not a simulated switch). */
   launchAtStartup: boolean;

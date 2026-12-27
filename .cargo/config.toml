@@ -1,4 +1,9 @@
+# Windows checks every jump that Ivy's program makes through a pointer (Control Flow Guard, which Microsoft's BinSkim asks
+# for): in the Rust code here, in llama.cpp below. CL also goes to the C++ compiler from scripts/build.mjs.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "control-flow-guard=yes"]
+
 [env]
 CMAKE_GENERATOR = "Ninja"
 _CL_ = "/FS"
-CL = "/FS"
+CL = "/FS /guard:cf"

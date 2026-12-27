@@ -2053,6 +2053,17 @@ static void ggml_compute_forward_concat_f32(
 
     const float * x;
 
+    // IVY PATCH: side by side, whole rows can be copied, by all threads (it was one number at a time on one thread).
+    if (dim == 0 && nb00 == sizeof(float) && nb10 == sizeof(float) && nb0 == sizeof(float)) {
+        for (int64_t r = ith; r < ne1 * ne2 * ne3; r += nth) {
+            const int64_t i1 = r % ne1, i2 = r / ne1 % ne2, i3 = r / ne1 / ne2;
+            char * y = (char *) dst->data + i1*nb1 + i2*nb2 + i3*nb3;
+            memcpy(y, (const char *) src0->data + i1*nb01 + i2*nb02 + i3*nb03, ne00 * sizeof(float));
+            memcpy(y + ne00 * sizeof(float), (const char *) src1->data + i1*nb11 + i2*nb12 + i3*nb13, ne10 * sizeof(float));
+        }
+        return;
+    }
+
     // TODO: smarter multi-theading
     for (int i3 = 0; i3 < ne3; i3++) {
         for (int i2 = ith; i2 < ne2; i2 += nth) {
@@ -6940,6 +6951,101 @@ void ggml_compute_forward_col2im_1d(
 
 // ggml_compute_forward_conv_2d
 
+// IVY PATCH: c = a * b' for a convolution: m patches times n filters of k values each. The general routine reads whole rows of
+// k = 4,320 values at a time, which don't fit the processor's first cache; this one goes through them in strips that do.
+#if defined(__AVX2__) && defined(__FMA__)
+constexpr int64_t IVY_CONV_STRIP = 288;
+
+template <int R>
+static void ivy_conv_tile(int64_t kc, const float * a, int64_t lda, const float * b, float * c, int64_t ldc) {
+    __m256 lo[R], hi[R];
+    for (int r = 0; r < R; r++) {
+        lo[r] = _mm256_loadu_ps(c + r * ldc);
+        hi[r] = _mm256_loadu_ps(c + r * ldc + 8);
+    }
+    for (int64_t q = 0; q < kc; q++) {
+        const __m256 b0 = _mm256_load_ps(b + 16 * q);
+        const __m256 b1 = _mm256_load_ps(b + 16 * q + 8);
+        for (int r = 0; r < R; r++) {
+            const __m256 x = _mm256_broadcast_ss(a + r * lda + q);
+            lo[r] = _mm256_fmadd_ps(x, b0, lo[r]);
+            hi[r] = _mm256_fmadd_ps(x, b1, hi[r]);
+        }
+    }
+    for (int r = 0; r < R; r++) {
+        _mm256_storeu_ps(c + r * ldc, lo[r]);
+        _mm256_storeu_ps(c + r * ldc + 8, hi[r]);
+    }
+}
+
+// The same for 6 rows, written out: MSVC keeps the arrays above in memory instead of registers.
+static void ivy_conv_tile_6(int64_t kc, const float * a, int64_t lda, const float * b, float * c, int64_t ldc) {
+    __m256 l0 = _mm256_loadu_ps(c + 0 * ldc), h0 = _mm256_loadu_ps(c + 0 * ldc + 8);
+    __m256 l1 = _mm256_loadu_ps(c + 1 * ldc), h1 = _mm256_loadu_ps(c + 1 * ldc + 8);
+    __m256 l2 = _mm256_loadu_ps(c + 2 * ldc), h2 = _mm256_loadu_ps(c + 2 * ldc + 8);
+    __m256 l3 = _mm256_loadu_ps(c + 3 * ldc), h3 = _mm256_loadu_ps(c + 3 * ldc + 8);
+    __m256 l4 = _mm256_loadu_ps(c + 4 * ldc), h4 = _mm256_loadu_ps(c + 4 * ldc + 8);
+    __m256 l5 = _mm256_loadu_ps(c + 5 * ldc), h5 = _mm256_loadu_ps(c + 5 * ldc + 8);
+    const float * a3 = a + 3 * lda;
+    for (int64_t q = 0; q < kc; q++, a++, a3++, b += 16) {
+        const __m256 b0 = _mm256_load_ps(b), b1 = _mm256_load_ps(b + 8);
+        __m256 x = _mm256_broadcast_ss(a);
+        l0 = _mm256_fmadd_ps(x, b0, l0); h0 = _mm256_fmadd_ps(x, b1, h0);
+        x = _mm256_broadcast_ss(a + lda);
+        l1 = _mm256_fmadd_ps(x, b0, l1); h1 = _mm256_fmadd_ps(x, b1, h1);
+        x = _mm256_broadcast_ss(a + 2 * lda);
+        l2 = _mm256_fmadd_ps(x, b0, l2); h2 = _mm256_fmadd_ps(x, b1, h2);
+        x = _mm256_broadcast_ss(a3);
+        l3 = _mm256_fmadd_ps(x, b0, l3); h3 = _mm256_fmadd_ps(x, b1, h3);
+        x = _mm256_broadcast_ss(a3 + lda);
+        l4 = _mm256_fmadd_ps(x, b0, l4); h4 = _mm256_fmadd_ps(x, b1, h4);
+        x = _mm256_broadcast_ss(a3 + 2 * lda);
+        l5 = _mm256_fmadd_ps(x, b0, l5); h5 = _mm256_fmadd_ps(x, b1, h5);
+    }
+    _mm256_storeu_ps(c + 0 * ldc, l0); _mm256_storeu_ps(c + 0 * ldc + 8, h0);
+    _mm256_storeu_ps(c + 1 * ldc, l1); _mm256_storeu_ps(c + 1 * ldc + 8, h1);
+    _mm256_storeu_ps(c + 2 * ldc, l2); _mm256_storeu_ps(c + 2 * ldc + 8, h2);
+    _mm256_storeu_ps(c + 3 * ldc, l3); _mm256_storeu_ps(c + 3 * ldc + 8, h3);
+    _mm256_storeu_ps(c + 4 * ldc, l4); _mm256_storeu_ps(c + 4 * ldc + 8, h4);
+    _mm256_storeu_ps(c + 5 * ldc, l5); _mm256_storeu_ps(c + 5 * ldc + 8, h5);
+}
+
+static void ivy_conv_mul(const ggml_compute_params * params, int64_t m, int64_t n, int64_t k, const float * a, const float * b, float * c) {
+    if (params->ith == 0) {
+        ggml_threadpool_chunk_set(params->threadpool, params->nth);
+    }
+    ggml_barrier(params->threadpool);
+    alignas(32) float strip[IVY_CONV_STRIP * 16];
+    // Each piece of work is 16 filters, for all patches.
+    for (int64_t j = params->ith; j < n / 16; j = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+        float * cj = c + 16 * j;
+        for (int64_t i = 0; i < m; i++) {
+            memset(cj + i * n, 0, 16 * sizeof(float));
+        }
+        for (int64_t k0 = 0; k0 < k; k0 += IVY_CONV_STRIP) {
+            const int64_t kc = std::min(IVY_CONV_STRIP, k - k0);
+            for (int64_t f = 0; f < 16; f++) {
+                const float * from = b + (16 * j + f) * k + k0;
+                for (int64_t q = 0; q < kc; q++) {
+                    strip[16 * q + f] = from[q];
+                }
+            }
+            const float * a0 = a + k0;
+            int64_t i = 0;
+            for (; i + 6 <= m; i += 6) {
+                ivy_conv_tile_6(kc, a0 + i * k, k, strip, cj + i * n, n);
+            }
+            switch (m - i) {
+                case 5: ivy_conv_tile<5>(kc, a0 + i * k, k, strip, cj + i * n, n); break;
+                case 4: ivy_conv_tile<4>(kc, a0 + i * k, k, strip, cj + i * n, n); break;
+                case 3: ivy_conv_tile<3>(kc, a0 + i * k, k, strip, cj + i * n, n); break;
+                case 2: ivy_conv_tile<2>(kc, a0 + i * k, k, strip, cj + i * n, n); break;
+                case 1: ivy_conv_tile<1>(kc, a0 + i * k, k, strip, cj + i * n, n); break;
+            }
+        }
+    }
+}
+#endif
 
 static void ggml_compute_forward_conv_2d_impl(const ggml_compute_params * params,
                                               const ggml_tensor *         kernel,  // [KW, KH, IC, OC]
@@ -7041,6 +7147,11 @@ static void ggml_compute_forward_conv_2d_impl(const ggml_compute_params * params
         GGML_ASSERT(gemm_output + patch_n * c_out <= (float*)tmp + params->wsize);
 
         // GEMM: patches[patch_n, knl_n] × kernel[knl_n, c_out] = output[patch_n, c_out]
+#if defined(__AVX2__) && defined(__FMA__)
+        if (kernel_type == GGML_TYPE_F32 && c_out % 16 == 0) { // IVY PATCH
+            ivy_conv_mul(params, patch_n, c_out, knl_n, (const float *) tmp, (const float *) knl_data, gemm_output);
+        } else
+#endif
         ggml_call_mul_mat(kernel_type, params, patch_n, c_out, knl_n, tmp, knl_data, gemm_output);
 
         ggml_barrier(params->threadpool);
@@ -9112,7 +9223,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
     const bool use_ref = params->use_ref;
 
     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
-    const bool use_split_kv_path = !use_ref && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+    // IVY PATCH: off. It adds up a pass of one word in another order than a pass of several, so checking guessed words
+    // changed the text of recordings over 35 s (2026-12-25). The work is shared out by attention head instead.
+    const bool use_split_kv_path = false && !use_ref && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
 
     if (use_split_kv_path) {
         const int64_t chunk_size = (nek1 + nth - 1) / nth;

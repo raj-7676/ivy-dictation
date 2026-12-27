@@ -5,9 +5,10 @@
 // At install time, src-tauri/installer/hooks.nsh copies the model files from next to the setup exe into
 // $INSTDIR\models\ivy-lite (an offline install); otherwise Ivy downloads them on first start
 // (src-tauri/src/model.rs, from the v0.2.6 release). Upload every file in the folder to the GitHub release.
-import { copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -55,6 +56,14 @@ for (const f of MODEL_FILES) {
   }
 }
 
+// The helper model goes into the setup file itself (hooks.nsh), and into the release for whoever builds Ivy.
+const HELPER = 'ivy-helper-Q4_K_M.gguf';
+const helper = path.join(liteDir, HELPER);
+if (!existsSync(helper) || (await sha256(helper)) !== 'dafd91c59391363efbc7cf4d1c46bb52a182e1f121cf44cfa3a7828dbc0f67d3') {
+  console.error(`Missing or wrong: ${helper}. Run \`npm run setup-models\` first.`);
+  process.exit(1);
+}
+
 // hooks.nsh bundles Microsoft's VC++ redistributable (Ivy's speech engine needs its runtime). Not in git
 // (24 MB): fetch the official one when missing, and refuse anything not signed by Microsoft.
 const vcRedist = path.join(root, 'src-tauri', 'installer', 'vc_redist.x64.exe');
@@ -75,12 +84,22 @@ const { target_directory } = JSON.parse(
 );
 const nsisDir = path.join(target_directory, 'release', 'bundle', 'nsis');
 
-console.log('Building installer (npm run tauri build)...');
-execFileSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'tauri', 'build'], {
-  cwd: root,
+// Not in the repository, and not at GitHub: that is the point of it. Asked for first, so nobody builds for nothing.
+const key = process.env.IVY_SIGN_KEY ?? path.join(homedir(), 'IvyKeysBackup', 'ivy-update.key');
+if (!existsSync(key)) {
+  console.error(`Missing ${key}: without the maker's key Ivy won't install this release as an update.`);
+  process.exit(1);
+}
+
+const out = path.join(root, 'release', `Ivy-${version}`);
+mkdirSync(out, { recursive: true });
+const licenses = path.join(out, 'THIRD-PARTY-LICENSES.txt');
+execFileSync(process.execPath, [path.join(root, 'scripts', 'licenses.mjs'), licenses], { stdio: 'inherit' });
+
+console.log('Building installer (scripts/build.mjs)...');
+execFileSync(process.execPath, [path.join(root, 'scripts', 'build.mjs')], {
   stdio: 'inherit',
-  shell: true,
-  env: { ...process.env, IVY_VC_REDIST: vcRedist }, // read by hooks.nsh at compile time
+  env: { ...process.env, IVY_VC_REDIST: vcRedist, IVY_LICENSES: licenses, IVY_HELPER_MODEL: helper }, // read by hooks.nsh at compile time
 });
 
 const installerName = readdirSync(nsisDir).find((f) => f.endsWith('-setup.exe') && f.includes(version));
@@ -89,10 +108,8 @@ if (!installerName) {
   process.exit(1);
 }
 
-const out = path.join(root, 'release', `Ivy-${version}`);
-mkdirSync(out, { recursive: true });
 copyFileSync(path.join(nsisDir, installerName), path.join(out, installerName));
-for (const f of MODEL_FILES) {
+for (const f of [...MODEL_FILES, HELPER]) {
   console.log(`Copying ${f}...`);
   copyFileSync(path.join(liteDir, f), path.join(out, f));
 }
@@ -103,10 +120,17 @@ copyFileSync(path.join(root, 'LICENSES', 'IVY-MODEL-LICENSE.txt'), path.join(out
 
 console.log('Hashing (SHA256SUMS.txt)...');
 const sums = [];
-for (const f of readdirSync(out).filter((f) => f !== 'SHA256SUMS.txt')) {
+const list = path.join(out, 'SHA256SUMS.txt');
+for (const f of readdirSync(out).filter((f) => !f.startsWith('SHA256SUMS.txt'))) {
   sums.push(`${await sha256(path.join(out, f))}  ${f}`);
 }
-writeFileSync(path.join(out, 'SHA256SUMS.txt'), sums.join('\n') + '\n');
+writeFileSync(list, sums.join('\n') + '\n');
+// Ivy installs nothing that isn't on a list signed with this key (src-tauri/src/update.rs has its public half).
+const tauri = path.join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js');
+execFileSync(process.execPath, [tauri, 'signer', 'sign', '-f', key, '-p', process.env.IVY_SIGN_PASSWORD ?? '', list], { stdio: 'ignore' });
+// Tauri wraps the signature once more. Unwrapped, everybody's `minisign` can check it too.
+writeFileSync(`${list}.minisig`, Buffer.from(readFileSync(`${list}.sig`, 'utf8'), 'base64'));
+rmSync(`${list}.sig`);
 
 console.log(`\nRelease folder ready (upload every file to the GitHub release):\n  ${out}`);
 for (const f of readdirSync(out)) {

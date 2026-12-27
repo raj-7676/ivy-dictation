@@ -1,12 +1,14 @@
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, CString};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::LlamaModel;
+
+use crate::helper::Helper;
 
 static GLOBAL_BACKEND: OnceLock<Arc<LlamaBackend>> = OnceLock::new();
 
@@ -14,7 +16,7 @@ pub(crate) fn get_or_init_backend() -> Result<Arc<LlamaBackend>, String> {
     if let Some(backend) = GLOBAL_BACKEND.get() {
         return Ok(backend.clone());
     }
-    small_memory_blocks();
+    share_the_card();
     let backend = Arc::new(LlamaBackend::init().map_err(|e| format!("llama backend init failed: {e}"))?);
     let _ = GLOBAL_BACKEND.set(backend.clone());
     Ok(GLOBAL_BACKEND.get().unwrap().clone())
@@ -23,26 +25,45 @@ pub(crate) fn get_or_init_backend() -> Result<Arc<LlamaBackend>, String> {
 /// llama.cpp asks for graphics memory in blocks of 1 GB. With the speech and the rewrite model both loaded, the driver
 /// put one of those blocks in ordinary memory although the card had 1.2 GB free, and every rewrite took 2.5 s instead
 /// of 0.27 s (RTX 4060 8 GB, 2026-12-24). And while a block is being taken the whole screen stands still: 60 to 270 ms
-/// for each 256 MB, one late picture or none with 16 MB. llama.cpp reads the setting with the
-/// C runtime's `getenv`, which doesn't see `std::env::set_var`.
-fn small_memory_blocks() {
+/// for each 256 MB, one late picture or none with 16 MB.
+/// The other two settings let other programs onto a slow card in between (`ggml_vk_pace` in ggml-vulkan.cpp): at most two
+/// pieces of work waiting there, and one at a time in passes over 20 ms. A page beside Ivy on an Intel UHD chip went from
+/// 77 to 125 pictures a second, its longest stop from 195 to 36 ms; Ivy alone takes 7% longer there and no longer on an
+/// RTX 4060 (2026-12-25).
+/// And memory the processor can't see is taken, given back and filled faster: a 2.7 GB model was ready in 1.5 s instead
+/// of 3.1 s.
+/// llama.cpp reads settings with the C runtime's `getenv`, which doesn't see `std::env::set_var`.
+fn share_the_card() {
     extern "C" {
         fn _putenv_s(name: *const c_char, value: *const c_char) -> i32;
     }
-    if std::env::var_os("GGML_VK_SUBALLOCATION_BLOCK_SIZE").is_none() {
-        unsafe { _putenv_s(c"GGML_VK_SUBALLOCATION_BLOCK_SIZE".as_ptr(), c"16777216".as_ptr()) };
+    for (name, value) in [
+        (c"GGML_VK_SUBALLOCATION_BLOCK_SIZE", c"16777216"),
+        (c"GGML_VK_MAX_IN_FLIGHT", c"2"),
+        (c"GGML_VK_MAX_BUSY_MS", c"20"),
+        (c"GGML_VK_DISABLE_HOST_VISIBLE_VIDMEM", c"1"),
+    ] {
+        if std::env::var_os(name.to_str().unwrap()).is_none() {
+            unsafe { _putenv_s(name.as_ptr(), value.as_ptr()) };
+        }
     }
 }
+
+/// What the speech model takes on a graphics card.
+pub(crate) const SPEECH_MB: u64 = 3450;
 
 const LITE_DIR: &str = "ivy-lite";
 const MODEL_NAME: &str = "ivy-lite-Q8_0.gguf";
 const MMPROJ_NAME: &str = "mmproj-ivy-lite-f16.gguf";
+const HELPER_NAME: &str = "ivy-helper-Q4_K_M.gguf";
 
 pub struct LiteEngine {
     _backend: Arc<LlamaBackend>,
     model: LlamaModel,
     pub(crate) mtmd_ctx: *mut llama_cpp_sys_2::mtmd_context,
     pub(crate) lctx: *mut llama_cpp_sys_2::llama_context,
+    /// Guesses words for the model to check. `None`: no file, no room, or no gain on this PC. Then it's one word per pass.
+    helper: Mutex<Option<Helper>>,
     pub is_cpu_mode: bool,
     pub(crate) inference_lock: Mutex<()>,
     /// Bumped whenever the model's memory (KV cache) is cleared, so live reading (live.rs) knows its memory is gone.
@@ -56,6 +77,7 @@ unsafe impl Sync for LiteEngine {}
 
 impl Drop for LiteEngine {
     fn drop(&mut self) {
+        *self.helper() = None; // it works on `lctx`
         unsafe {
             if !self.lctx.is_null() {
                 llama_cpp_sys_2::llama_free(self.lctx);
@@ -75,37 +97,145 @@ pub(crate) fn threads() -> i32 {
     asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() as i32).min(8))
 }
 
+/// Whether loading the helper can pay on this PC.
+fn helper_pays(is_cpu_mode: bool) -> bool {
+    extern "C" {
+        fn ggml_ivy_vnni() -> i32; // vendor/llama-cpp-sys-2/llama.cpp/ggml/src/ggml-cpu/arch/x86/repack.cpp
+    }
+    // Checking several words at once is cheap on a processor only with VNNI instructions (Intel since 2021, AMD since Zen 4).
+    !is_cpu_mode || unsafe { ggml_ivy_vnni() } != 0
+}
+
+/// How often the helper was tried on the card, or on the processor, and was no use there. Once, another program may have been in
+/// the way. After the second time engines are loaded without it.
+static NO_HELPER: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
+
+/// What `keep_helper_if_good` in live.rs found out. A helper that changed the text is never tried again.
+pub(crate) fn helper_paid(is_cpu_mode: bool, paid: bool, same_text: bool) {
+    let times = &NO_HELPER[is_cpu_mode as usize];
+    times.store(if paid { 0 } else if same_text { times.load(Ordering::Relaxed) + 1 } else { 2 }, Ordering::Relaxed);
+}
+
 type CachedEngine = (bool, Arc<LiteEngine>);
 static ENGINE: RwLock<Option<CachedEngine>> = RwLock::new(None);
 
+/// Also after a crash while a model was loading: a lock that stays "poisoned" would end every dictation until Ivy restarts.
+fn engine_lock() -> RwLockWriteGuard<'static, Option<CachedEngine>> {
+    ENGINE.write().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn unload_engine() {
-    if let Ok(mut lock) = ENGINE.write() {
-        if lock.is_some() {
-            log::info!("Ivy: Unloading Lite engine from memory");
-            *lock = None;
+    if engine_lock().take().is_some() {
+        log::info!("Ivy: Unloading Lite engine from memory");
+    }
+}
+
+/// Takes the engine out of memory and returns when its memory is free. Whoever still works with it lets go first.
+pub fn make_way() {
+    let Some((_, old)) = engine_lock().take() else { return };
+    let t = Instant::now();
+    while Arc::strong_count(&old) > 1 && t.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Whether llama.cpp found graphics it can work with: a card or a chip inside the processor, of any brand.
+pub fn has_card() -> bool {
+    static CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if crate::pretend::pc().is_some_and(|pc| pc.card == 0.0) {
+        return false;
+    }
+    *CARD.get_or_init(|| {
+        use llama_cpp_2::LlamaBackendDeviceType::{Gpu, IntegratedGpu};
+        get_or_init_backend().is_ok() && llama_cpp_2::list_llama_ggml_backend_devices().iter().any(|d| matches!(d.device_type, Gpu | IntegratedGpu))
+    })
+}
+
+/// The engine in use, whichever device it is on. Waits while one is loading.
+pub fn loaded() -> Option<Arc<LiteEngine>> {
+    ENGINE.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, e)| e.clone())
+}
+
+/// Whether one is ready, without waiting for one that is loading.
+pub fn is_there() -> bool {
+    ENGINE.try_read().is_ok_and(|e| e.is_some())
+}
+
+/// Moves to the device `cpu` asks for (charger out or in, or the switch in Settings). The engine in use stays in use until
+/// the new one is loaded and `ready` has run: a dictation in those 3 to 4 seconds doesn't wait. Only where memory is short
+/// the old one goes first. Returns the new engine, or `None` if there was nothing to do.
+pub fn move_engine(models_dir: &Path, cpu: impl Fn() -> bool, ready: impl Fn(&Arc<LiteEngine>)) -> Result<Option<Arc<LiteEngine>>, String> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let is_cpu_mode = cpu();
+        if loaded().is_some_and(|e| e.is_cpu_mode == is_cpu_mode) {
+            return Ok(None);
+        }
+        if free_memory_gb() < 6.0 {
+            unload_engine();
+        }
+        let new = Arc::new(LiteEngine::load(models_dir, is_cpu_mode)?);
+        ready(&new);
+        // The charger may have moved again meanwhile.
+        if cpu() == is_cpu_mode {
+            let old = engine_lock().replace((is_cpu_mode, new.clone()));
+            // Freeing it takes 0.35 s, which would fall on the dictation that still uses it if that one let go last.
+            std::thread::spawn(move || {
+                while old.as_ref().is_some_and(|(_, e)| Arc::strong_count(e) > 1) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            return Ok(Some(new));
         }
     }
 }
 
+const GB: f64 = (1u64 << 30) as f64;
+
+/// The PC's memory in GB: free right now, and all there is.
+fn memory_gb() -> (f64, f64) {
+    if let Some(pc) = crate::pretend::pc() {
+        return ((pc.ram - pc.ram_others - own_gb()).max(0.0), pc.ram);
+    }
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    match unsafe { GlobalMemoryStatusEx(&mut m) } {
+        Ok(()) => (m.ullAvailPhys as f64 / GB, m.ullTotalPhys as f64 / GB),
+        Err(_) => (0.0, 0.0),
+    }
+}
+
+/// Memory of the PC that is free right now. A second engine needs about 3 GB, or 4 on a graphics chip that shares it.
+pub(crate) fn free_memory_gb() -> f64 {
+    memory_gb().0
+}
+
+/// Ivy's own part of the PC's memory in GB, without its window.
+fn own_gb() -> f64 {
+    use windows::Win32::System::{ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS}, Threading::GetCurrentProcess};
+    let mut own = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+    let _ = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut own, own.cb) };
+    own.WorkingSetSize as f64 / GB
+}
+
+/// The PC's memory in GB: what other programs use, and all there is.
+pub(crate) fn ram_use_gb() -> (f64, f64) {
+    let (free, all) = memory_gb();
+    ((all - free - own_gb()).max(0.0), all)
+}
+
 pub fn engine(models_dir: &Path, is_cpu_mode: bool) -> Result<Arc<LiteEngine>, String> {
-    if let Ok(lock) = ENGINE.read() {
-        if let Some((cached_cpu_mode, e)) = lock.as_ref() {
-            if *cached_cpu_mode == is_cpu_mode {
-                return Ok(e.clone());
-            }
-        }
+    if let Some(e) = loaded().filter(|e| e.is_cpu_mode == is_cpu_mode) {
+        return Ok(e);
     }
-
-    let mut lock = ENGINE.write().map_err(|e| e.to_string())?;
-    if let Some((cached_cpu_mode, e)) = lock.as_ref() {
-        if *cached_cpu_mode == is_cpu_mode {
-            return Ok(e.clone());
-        }
+    let mut lock = engine_lock();
+    if let Some((_, e)) = lock.as_ref().filter(|(cpu, _)| *cpu == is_cpu_mode) {
+        return Ok(e.clone());
     }
-
-    let loaded = Arc::new(LiteEngine::load(models_dir, is_cpu_mode)?);
-    *lock = Some((is_cpu_mode, loaded.clone()));
-    Ok(loaded)
+    let new = Arc::new(LiteEngine::load(models_dir, is_cpu_mode)?);
+    *lock = Some((is_cpu_mode, new.clone()));
+    Ok(new)
 }
 
 fn clear_kv_cache(lctx: *mut llama_cpp_sys_2::llama_context) {
@@ -115,7 +245,14 @@ fn clear_kv_cache(lctx: *mut llama_cpp_sys_2::llama_context) {
     }
 }
 
+/// Letters of the user's own words that the model is told about, the newest words first. With more, the prompt and two minutes of
+/// speech don't fit into its memory together, and nothing was written at all. Ivy itself corrects by the whole list afterwards.
+const TOLD_LETTERS: usize = 3000;
+
 pub fn instruction(dictionary: &[String]) -> String {
+    let mut letters = 0;
+    let told = dictionary.iter().rev().take_while(|w| { letters += w.len() + 2; letters <= TOLD_LETTERS }).count();
+    let dictionary = &dictionary[dictionary.len() - told..];
     let base = "Write what the speaker means, ready to paste: apply their own corrections, keep every other word.";
     if dictionary.is_empty() {
         base.to_string()
@@ -129,8 +266,12 @@ pub fn format_prompt(dictionary: &[String], marker: &str) -> String {
     format!("<|im_start|>system\n{inst}<|im_end|>\n<|im_start|>user\n{marker}<|im_end|>\n<|im_start|>assistant\nlanguage English<asr_text>")
 }
 
+/// The user's own words are in every prompt. With many of them (over 1,500 letters), the model gets its former, larger memory:
+/// 4,096 words and pieces instead of 3,072, for 112 MB more. 120 s of speech with its text needs about 2,400.
+pub static BIG_DICTIONARY: AtomicBool = AtomicBool::new(false);
+
 impl LiteEngine {
-    fn load(models_dir: &Path, is_cpu_mode: bool) -> Result<Self, String> {
+    pub fn load(models_dir: &Path, is_cpu_mode: bool) -> Result<Self, String> {
         let lite_path = models_dir.join(LITE_DIR);
         let model_path = lite_path.join(MODEL_NAME);
         let mmproj_path = lite_path.join(MMPROJ_NAME);
@@ -150,7 +291,9 @@ impl LiteEngine {
         // (op_offload) and kept a 645 MB compute buffer there in CPU mode (after the GPU-busy switch Task Manager
         // still showed Ivy on the GPU, 2026-11-01). An empty
         // device list keeps CPU mode off the graphics card, as Settings says.
-        let mparams = if is_cpu_mode { mparams.with_devices(&[]).map_err(|e| e.to_string())? } else { mparams };
+        // The processor works with its own copy of the weights, laid out for it. A mapped file would stay in memory beside that
+        // copy: 1.8 GB for nothing here, 2.4 GB in rewrite.rs (2026-12-27).
+        let mparams = if is_cpu_mode { mparams.with_devices(&[]).map_err(|e| e.to_string())?.with_use_mmap(false) } else { mparams };
         let model = LlamaModel::load_from_file(&backend, &model_path, &mparams)
             .map_err(|e| format!("Lite model load failed: {e}"))?;
 
@@ -164,6 +307,9 @@ impl LiteEngine {
         mtmd_params.use_gpu = !is_cpu_mode;
         mtmd_params.print_timings = false;
         mtmd_params.n_threads = threads;
+        // The practice run would take work space for 30 s of audio at once (554 MB on a graphics card). Ivy reads 8 s at a
+        // time, which needs 148 MB, and without that run the space is measured by the first real piece.
+        mtmd_params.warmup = false;
 
         let mtmd_ctx = unsafe {
             llama_cpp_sys_2::mtmd_init_from_file(mmproj_cstr.as_ptr(), raw_model, mtmd_params)
@@ -173,7 +319,7 @@ impl LiteEngine {
         }
 
         let mut cparams = unsafe { llama_cpp_sys_2::llama_context_default_params() };
-        cparams.n_ctx = 4096;
+        cparams.n_ctx = if BIG_DICTIONARY.load(Ordering::Relaxed) { 4096 } else { 3072 };
         cparams.n_batch = 1024;
         cparams.n_ubatch = 512;
         // Room for the outputs live.rs reads. The default keeps room for 512 (hundreds of MB of graphics memory), and
@@ -194,10 +340,20 @@ impl LiteEngine {
             return Err("failed to initialize llama context for Lite".into());
         }
 
+        // IVY_HELPER: another helper file for tests, or 0 for none.
+        let helper = match std::env::var("IVY_HELPER") {
+            Ok(v) if v == "0" => None,
+            Ok(v) => Some(v.into()),
+            Err(_) => Some(lite_path.join(HELPER_NAME)).filter(|p| p.exists()),
+        }
+        .filter(|_| helper_pays(is_cpu_mode) && NO_HELPER[is_cpu_mode as usize].load(Ordering::Relaxed) < 2)
+        .and_then(|p| Helper::load(lctx, &p, threads));
+
         log::info!(
-            "Ivy: Lite engine loaded (is_cpu_mode={}, threads={})",
+            "Ivy: Lite engine loaded (is_cpu_mode={}, threads={}, helper={})",
             is_cpu_mode,
-            threads
+            threads,
+            helper.is_some()
         );
 
         Ok(Self {
@@ -205,11 +361,16 @@ impl LiteEngine {
             model,
             mtmd_ctx,
             lctx,
+            helper: Mutex::new(helper),
             is_cpu_mode,
             epoch: AtomicU64::new(1),
             prefix_cache: Mutex::new(None),
             inference_lock: Mutex::new(()),
         })
+    }
+
+    pub(crate) fn helper(&self) -> MutexGuard<'_, Option<Helper>> {
+        self.helper.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn epoch(&self) -> u64 {
@@ -219,6 +380,9 @@ impl LiteEngine {
     /// Clears the model's memory (KV cache); live reading and the kept system prompt start over.
     pub(crate) fn clear_memory(&self) {
         clear_kv_cache(self.lctx);
+        if let Some(h) = self.helper().as_ref() {
+            h.forget();
+        }
         self.epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut c) = self.prefix_cache.lock() {
             *c = None;
@@ -255,143 +419,23 @@ impl LiteEngine {
         let deadline = Instant::now() + timeout;
         let _guard = self.inference_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut parts = Vec::new();
-        for chunk in split_long_audio(samples_16k_mono) {
-            let text = self.transcribe_chunk(chunk, dictionary, deadline)?;
+        let chunks = split_long_audio(samples_16k_mono);
+        let several = chunks.len() > 1;
+        for chunk in chunks {
+            if several && !crate::live::anyone_speaks(chunk, samples_16k_mono) {
+                continue;
+            }
+            let text = match crate::live::transcribe_chunk(self, chunk, dictionary, deadline) {
+                // Words in a script that takes many tokens can still be too many; better written without them than not at all.
+                // Not for other errors: a graphics card that is gone must not be asked again.
+                Err(e) if e == crate::live::NO_ROOM && !dictionary.is_empty() => crate::live::transcribe_chunk(self, chunk, &[], deadline)?,
+                text => text?,
+            };
             if !text.is_empty() {
                 parts.push(text);
             }
         }
         Ok(parts.join(" "))
-    }
-
-    fn transcribe_chunk(&self, samples: &[f32], dictionary: &[String], deadline: Instant) -> Result<String, String> {
-        if samples.is_empty() {
-            return Ok(String::new());
-        }
-        self.clear_memory();
-
-        let bitmap = unsafe { llama_cpp_sys_2::mtmd_bitmap_init_from_audio(samples.len(), samples.as_ptr()) };
-        if bitmap.is_null() {
-            return Err("failed to create audio bitmap from samples".into());
-        }
-
-        let marker = unsafe {
-            let m = llama_cpp_sys_2::mtmd_default_marker();
-            if m.is_null() {
-                "<__media__>"
-            } else {
-                CStr::from_ptr(m).to_str().unwrap_or("<__media__>")
-            }
-        };
-        let user_prompt = format_prompt(dictionary, marker);
-        let c_prompt = CString::new(user_prompt).map_err(|e| e.to_string())?;
-
-        let input_text = llama_cpp_sys_2::mtmd_input_text {
-            text: c_prompt.as_ptr(),
-            text_len: c_prompt.as_bytes().len(),
-            add_special: false,
-            parse_special: true,
-        };
-
-        let chunks = unsafe { llama_cpp_sys_2::mtmd_input_chunks_init() };
-        if chunks.is_null() {
-            unsafe { llama_cpp_sys_2::mtmd_bitmap_free(bitmap); }
-            return Err("failed to init input chunks".into());
-        }
-
-        let mut bitmaps = [bitmap as *const llama_cpp_sys_2::mtmd_bitmap];
-        let tok_res = unsafe {
-            llama_cpp_sys_2::mtmd_tokenize(self.mtmd_ctx, chunks, &input_text, bitmaps.as_mut_ptr(), 1)
-        };
-        if tok_res != 0 {
-            unsafe {
-                llama_cpp_sys_2::mtmd_bitmap_free(bitmap);
-                llama_cpp_sys_2::mtmd_input_chunks_free(chunks);
-            }
-            return Err(format!("mtmd_tokenize failed with code {tok_res}"));
-        }
-
-        let mut new_n_past: llama_cpp_sys_2::llama_pos = 0;
-        let eval_res = unsafe {
-            llama_cpp_sys_2::mtmd_helper_eval_chunks(self.mtmd_ctx, self.lctx, chunks, 0, 0, 1024, true, &mut new_n_past)
-        };
-        unsafe {
-            llama_cpp_sys_2::mtmd_bitmap_free(bitmap);
-            llama_cpp_sys_2::mtmd_input_chunks_free(chunks);
-        }
-        if eval_res != 0 {
-            self.clear_memory();
-            return Err(format!("mtmd_helper_eval_chunks failed with code {eval_res}"));
-        }
-
-        let max_new_tokens = (samples.len() as f32 / 16000.0 * 6.0) as usize + 64;
-        let text = self.greedy_decode(new_n_past, max_new_tokens, deadline);
-        self.clear_memory();
-        let trimmed = text?.trim()
-            .trim_end_matches("<|im_end|>")
-            .trim_end_matches("<|endoftext|>")
-            .trim()
-            .to_string();
-        Ok(trimmed)
-    }
-
-    fn greedy_decode(&self, mut n_past: llama_cpp_sys_2::llama_pos, max_tokens: usize, deadline: Instant) -> Result<String, String> {
-        let raw_model: *mut llama_cpp_sys_2::llama_model = unsafe { std::mem::transmute_copy(&self.model) };
-        let vocab = unsafe { llama_cpp_sys_2::llama_model_get_vocab(raw_model) };
-        let n_vocab = unsafe { llama_cpp_sys_2::llama_n_vocab(vocab) };
-        let mut bytes: Vec<u8> = Vec::new();
-        let batch = unsafe { llama_cpp_sys_2::llama_batch_init(1, 0, 1) };
-        let mut result = Ok(());
-
-        for _ in 0..max_tokens {
-            if Instant::now() > deadline {
-                result = Err("Lite generation timed out".to_string());
-                break;
-            }
-            let logits = unsafe { llama_cpp_sys_2::llama_get_logits_ith(self.lctx, -1) };
-            if logits.is_null() {
-                result = Err("no output from the model (GPU lost?)".to_string());
-                break;
-            }
-            let logits_slice = unsafe { std::slice::from_raw_parts(logits, n_vocab as usize) };
-            let mut best_id = 0;
-            let mut best_logit = f32::NEG_INFINITY;
-            for (id, &logit) in logits_slice.iter().enumerate() {
-                if logit > best_logit {
-                    best_logit = logit;
-                    best_id = id as i32;
-                }
-            }
-            // Stop at <|im_end|> (151645), <|endoftext|> (151643), or vocab EOG
-            if unsafe { llama_cpp_sys_2::llama_vocab_is_eog(vocab, best_id) } || best_id == 151645 || best_id == 151643 {
-                break;
-            }
-
-            let mut piece_buf = [0u8; 128];
-            let n_chars = unsafe {
-                llama_cpp_sys_2::llama_token_to_piece(vocab, best_id, piece_buf.as_mut_ptr() as *mut c_char, piece_buf.len() as i32, 0, false)
-            };
-            if n_chars > 0 {
-                bytes.extend_from_slice(&piece_buf[..n_chars as usize]);
-            }
-
-            unsafe {
-                *batch.token.offset(0) = best_id;
-                *batch.pos.offset(0) = n_past;
-                *batch.n_seq_id.offset(0) = 1;
-                *(*batch.seq_id.offset(0)).offset(0) = 0;
-                *batch.logits.offset(0) = 1;
-                let mut b = batch;
-                b.n_tokens = 1;
-                n_past += 1;
-                if llama_cpp_sys_2::llama_decode(self.lctx, b) != 0 {
-                    result = Err("llama_decode failed during generation".to_string());
-                    break;
-                }
-            }
-        }
-        unsafe { llama_cpp_sys_2::llama_batch_free(batch); }
-        result.map(|_| String::from_utf8_lossy(&bytes).into_owned())
     }
 }
 
@@ -399,31 +443,33 @@ impl LiteEngine {
 /// tokens, well inside the 4,096-token context. Ivy allows dictations up to 300 s.
 pub const CHUNK_SECS: usize = 120;
 
-/// Splits audio longer than `CHUNK_SECS` into pieces, cutting each at the quietest 100 ms window
-/// in the last 20 s before the limit, so a cut lands in a pause rather than mid-word.
-// ponytail: energy-based cut, not VAD; a correction spoken across a cut is not merged. Fine for
-// dictations under 2 min (almost all); revisit if long-form dictation becomes common.
-pub fn split_long_audio(samples: &[f32]) -> Vec<&[f32]> {
+/// Where to cut before `limit`: in the middle of this pause, the longest of the 20 s before it and most likely the end of a
+/// sentence. Without a real pause, the quietest 100 ms, so that no word is cut.
+pub(crate) fn pause_before(samples: &[f32], limit: usize) -> std::ops::Range<usize> {
     const SR: usize = 16_000;
     const WIN: usize = SR / 10;
-    let limit = CHUNK_SECS * SR;
+    let from = limit - 20 * SR;
+    if let Some(p) = crate::rulebooks::hallucinations::longest_pause(&samples[from..limit], SR as u32) {
+        return from + p.start..from + p.end;
+    }
+    let loud = |i: usize| samples[i..i + WIN].iter().map(|s| s * s).sum::<f32>();
+    let quietest = (from..=limit - WIN).step_by(WIN / 2).map(|i| (loud(i), i)).min_by(|a, b| a.0.total_cmp(&b.0));
+    quietest.map_or(limit..limit, |(_, i)| i..i + WIN)
+}
+
+pub(crate) fn middle(pause: &std::ops::Range<usize>) -> usize {
+    pause.start + pause.len() / 2
+}
+
+/// Splits audio longer than `CHUNK_SECS` into pieces, each cut in a pause.
+pub fn split_long_audio(samples: &[f32]) -> Vec<&[f32]> {
+    let limit = CHUNK_SECS * 16_000;
     let mut out = Vec::new();
     let mut rest = samples;
     while rest.len() > limit {
-        let search_start = limit - 20 * SR;
-        let mut best = limit;
-        let mut best_energy = f32::INFINITY;
-        let mut i = search_start;
-        while i + WIN <= limit {
-            let e: f32 = rest[i..i + WIN].iter().map(|s| s * s).sum();
-            if e < best_energy {
-                best_energy = e;
-                best = i + WIN / 2;
-            }
-            i += WIN / 2;
-        }
-        out.push(&rest[..best]);
-        rest = &rest[best..];
+        let (piece, more) = rest.split_at(middle(&pause_before(rest, limit)));
+        out.push(piece);
+        rest = more;
     }
     out.push(rest);
     out
@@ -436,6 +482,38 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::path::PathBuf;
     use serde::Deserialize;
+
+    #[test]
+    fn long_audio_is_cut_in_the_pause() {
+        let mut speech = vec![0.3; 130 * 16_000];
+        speech[110 * 16_000..111 * 16_000].fill(0.0);
+        let parts = split_long_audio(&speech);
+        assert_eq!(parts.len(), 2);
+        assert!((110 * 16_000..111 * 16_000).contains(&parts[0].len()));
+        assert_eq!(parts[0].len() + parts[1].len(), speech.len());
+        // The end of a sentence, not the short stop after a word, although that is just as quiet.
+        speech[104 * 16_000..104 * 16_000 + 6_000].fill(0.0);
+        assert!((110 * 16_000..111 * 16_000).contains(&split_long_audio(&speech)[0].len()));
+    }
+
+    /// `IVY_MODELS_DIR=<folder> cargo test --lib --release long_dictionary -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn a_long_dictionary_leaves_room_for_the_speech() {
+        let words: Vec<String> = (0..5000).map(|i| format!("Kalvorin{i}")).collect(); // as many as Settings lets in
+        let engine = LiteEngine::load(&PathBuf::from(std::env::var("IVY_MODELS_DIR").unwrap()), true).unwrap();
+        let sample = read_wav(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.wav"));
+        let text = engine.transcribe(&sample, &words, Duration::from_secs(60)).unwrap();
+        println!("{text}");
+        assert_eq!(text, REFERENCE_SAMPLE);
+    }
+
+    #[test]
+    fn only_the_newest_words_when_there_are_too_many() {
+        let words: Vec<String> = (0..5000).map(|i| format!("word{i}")).collect();
+        let told = instruction(&words);
+        assert!(told.ends_with("word4998, word4999.") && !told.contains("word1000,") && told.len() < TOLD_LETTERS + 200);
+    }
 
     #[test]
     fn instruction_matches_training_prompt_exactly() {
@@ -677,12 +755,12 @@ mod tests {
         println!("\n>>> Benchmarking Lite GPU (Vulkan)...");
         unload_engine();
         let (_, ram_baseline) = get_mem_mb();
-        let vram_baseline = crate::gpu_monitor::query_gpu_telemetry().used_vram_mb;
+        let vram_baseline = crate::gpu_monitor::own_vram_mb();
 
         let t0 = Instant::now();
         let lite_gpu = engine(&models_dir, false).expect("load Lite GPU");
         let cold_load_gpu = t0.elapsed().as_millis();
-        let vram_post_load = crate::gpu_monitor::query_gpu_telemetry().used_vram_mb;
+        let vram_post_load = crate::gpu_monitor::own_vram_mb();
         let (_, ram_post_load) = get_mem_mb();
         let lite_gpu_vram = vram_post_load.saturating_sub(vram_baseline);
         let lite_gpu_ram = ram_post_load.saturating_sub(ram_baseline);

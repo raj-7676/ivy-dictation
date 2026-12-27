@@ -43,6 +43,8 @@ pub struct VoiceStats {
 }
 
 const FRAME_SECS: f32 = 0.03;
+/// Less voice than this is nobody speaking (A1).
+pub const LEAST_VOICE_SECS: f32 = 0.25;
 
 /// Per-frame voice decision with a noise-adaptive energy threshold: a frame is voiced when it is
 /// 6 dB above the recording's own noise floor (10th percentile) and above an absolute -50 dBFS.
@@ -75,14 +77,36 @@ pub fn voiced_frames(samples: &[f32], sample_rate: u32) -> Vec<bool> {
     out
 }
 
+fn secs_of(voiced: &[bool]) -> f32 {
+    voiced.iter().filter(|&&v| v).count() as f32 * FRAME_SECS
+}
+
+/// A1 for a part of a recording.
+pub fn anyone_speaks(samples: &[f32], sample_rate: u32) -> bool {
+    secs_of(&voiced_frames(samples, sample_rate)) >= LEAST_VOICE_SECS
+}
+
+/// The longest stretch without voice, in samples. `None`: nothing over 0.3 s.
+pub fn longest_pause(samples: &[f32], sample_rate: u32) -> Option<std::ops::Range<usize>> {
+    let (mut run, mut longest, mut end) = (0, 0, 0);
+    for (i, voiced) in voiced_frames(samples, sample_rate).into_iter().enumerate() {
+        run = if voiced { 0 } else { run + 1 };
+        if run > longest {
+            (longest, end) = (run, i + 1);
+        }
+    }
+    let frame = (sample_rate as f32 * FRAME_SECS) as usize;
+    (longest as f32 * FRAME_SECS > 0.3).then(|| (end - longest) * frame..(end * frame).min(samples.len()))
+}
+
 /// Stage A. Returns the audio to recognize (empty = silence, transcribe nothing) and its stats.
 pub fn prepare_audio(samples: &[f32], sample_rate: u32) -> (Vec<f32>, VoiceStats) {
     let n = ((sample_rate as f32 * FRAME_SECS) as usize).max(1);
     let voiced = voiced_frames(samples, sample_rate);
-    let voiced_secs = voiced.iter().filter(|&&v| v).count() as f32 * FRAME_SECS;
+    let voiced_secs = secs_of(&voiced);
     let stats = VoiceStats { voiced_secs, total_secs: samples.len() as f32 / sample_rate as f32 };
     // A1
-    if voiced_secs < 0.25 {
+    if voiced_secs < LEAST_VOICE_SECS {
         return (Vec::new(), stats);
     }
     // A2
@@ -145,7 +169,7 @@ fn sentences(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     for (i, &c) in chars.iter().enumerate() {
         cur.push(c);
-        let end = matches!(c, '.' | '?' | '!') && chars.get(i + 1).map_or(true, |n| n.is_whitespace());
+        let end = matches!(c, '.' | '?' | '!') && chars.get(i + 1).is_none_or(|n| n.is_whitespace());
         if end || c == '\n' {
             if !cur.trim().is_empty() {
                 out.push(cur.trim().to_string());

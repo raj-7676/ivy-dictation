@@ -1,5 +1,6 @@
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
+import {MotionConfig} from 'motion/react';
 import CapsuleWindow from './CapsuleWindow.tsx';
 import '@fontsource/gabarito/latin-500.css';
 import '@fontsource/gabarito/latin-600.css';
@@ -37,7 +38,9 @@ window.addEventListener('unhandledrejection', (e) => showFatalError(e.reason));
 try {
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
-      <CapsuleWindow />
+      <MotionConfig reducedMotion="user">
+        <CapsuleWindow />
+      </MotionConfig>
     </StrictMode>,
   );
 } catch (err) {

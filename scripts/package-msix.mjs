@@ -28,7 +28,7 @@ if (!existsSync(identityFile)) {
 const identity = JSON.parse(readFileSync(identityFile, 'utf8'));
 
 const liteDir = path.join(root, 'src-tauri', 'models', 'ivy-lite');
-for (const f of ['ivy-lite-Q8_0.gguf', 'mmproj-ivy-lite-f16.gguf']) {
+for (const f of ['ivy-lite-Q8_0.gguf', 'mmproj-ivy-lite-f16.gguf', 'ivy-helper-Q4_K_M.gguf']) {
   if (!existsSync(path.join(liteDir, f))) {
     console.error(`Missing ${path.join(liteDir, f)}: run \`npm run setup-models\` first.`);
     process.exit(1);
@@ -57,7 +57,7 @@ if (!redistRoot) {
 
 if (!process.argv.includes('--skip-build')) {
   // Same exe as the setup build, without the NSIS bundle.
-  execFileSync('npm run tauri build -- --no-bundle', { cwd: root, stdio: 'inherit', shell: true });
+  execFileSync(process.execPath, [path.join(root, 'scripts', 'build.mjs'), '--no-bundle'], { stdio: 'inherit' });
 }
 const targetDir = process.env.CARGO_TARGET_DIR || path.join(root, 'src-tauri', 'target');
 const exe = path.join(targetDir, 'release', 'app.exe');
@@ -90,6 +90,7 @@ const manifest = readFileSync(path.join(msixDir, 'AppxManifest.xml'), 'utf8')
 writeFileSync(path.join(stage, 'AppxManifest.xml'), manifest);
 for (const license of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) copyFileSync(path.join(root, license), path.join(stage, license));
 cpSync(path.join(root, 'LICENSES'), path.join(stage, 'LICENSES'), { recursive: true });
+execFileSync(process.execPath, [path.join(root, 'scripts', 'licenses.mjs'), path.join(stage, 'THIRD-PARTY-LICENSES.txt')], { stdio: 'inherit' });
 
 // Windows only finds the size/unplated variants through a resources.pri index. Built from the manifest and Assets
 // alone, so makepri doesn't walk the 2.4 GB model.

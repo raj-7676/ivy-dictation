@@ -79,7 +79,7 @@ pub(crate) fn cap_first(s: &str) -> String {
 
 /// Applies `f` to every line separately, keeping line breaks exactly as they are.
 pub(crate) fn per_line(text: &str, f: impl Fn(&str) -> String) -> String {
-    text.split('\n').map(|l| f(l)).collect::<Vec<_>>().join("\n")
+    text.split('\n').map(f).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]

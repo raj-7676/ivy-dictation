@@ -7,7 +7,7 @@
 // the model hold the full rate.
 
 export interface HoneyScene {
-  /** Width and height of the black pill. The honey keeps to its top 58 px; a taller pill has a line of text below. */
+  /** Width and height of the black pill. Without `y` the honey keeps to its top 58 px, a line of text below it. */
   pill: [number, number];
   /** voice: a ribbon as thick as the microphone is loud. work: a drop rolling end to end. drop: one resting drop. */
   kind: 'voice' | 'work' | 'drop';
@@ -25,6 +25,10 @@ export interface HoneyScene {
   round?: number;
   /** The drop's near end stays put and only the far end moves, this briskly (spring stiffness): a bar, a slider. */
   rooted?: number;
+  /** Centre height of the honey. Left out: the pill's top row. */
+  y?: number;
+  /** A small second drop: the tick that stays behind when the honey falls down to the slider. */
+  tick?: { x: number; y: number; r: number };
   /** Radius of a bead at the far end of a rooted drop: a slider's handle. */
   bead?: number;
 }
@@ -76,7 +80,7 @@ class Spring {
 const VERTEX = 'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}';
 const FRAGMENT = `precision highp float;
 uniform vec2 size;uniform float Z,T,boil,neck,fade,down,bare,R,ink;
-uniform vec4 P,K,N,V,B[${BLOBS}];uniform float A[${BUMPS}];uniform vec2 L;uniform sampler2D words;
+uniform vec4 P,K,N,V,D,B[${BLOBS}];uniform float A[${BUMPS}];uniform vec2 L;uniform sampler2D words;
 float smin(float a,float b,float k){float h=max(k-abs(a-b),0.)/k;return min(a,b)-h*h*k*.25;} // Inigo Quilez, MIT
 float rbox(vec2 p,vec2 b,float r){vec2 q=abs(p)-b+r;return length(max(q,0.))+min(max(q.x,q.y),0.)-r;}
 float ribbon(vec2 p){
@@ -91,14 +95,15 @@ float map(vec2 p){if(down>.5)p=p.yx;
   float d=K.w>.5?rbox(p-K.xy,K.zw,min(R,min(K.z,K.w))):1e3;
   if(V.w>.3)d=smin(d,ribbon(p),14.);
   for(int i=0;i<${BLOBS};i++)if(B[i].z>.3)d=smin(d,length(p-B[i].xy)-B[i].z,12.);
+  if(D.z>.3)d=smin(d,length(p-D.xy)-D.z,9.);
   if(neck>.35){vec2 a=p-N.xy,b=N.zw-N.xy;float h=clamp(dot(a,b)/max(dot(b,b),1e-3),0.,1.);d=smin(d,length(a-b*h)-neck*mix(1.,.45,sin(h*3.1416)),9.);}
   return d+boil*(1.5*sin(p.x*.105+T*9.)*cos(p.y*.12-T*7.)+1.1*sin(p.x*.17-T*13.+p.y*.16));}
 float dome(float d){float t=clamp(-d/20.,0.,1.);return 20.*sqrt(t*(2.-t));}
 float box(vec2 q,vec2 s,vec2 f){q=abs(q)-s;return smoothstep(f.x,-f.x,q.x)*smoothstep(f.y,-f.y,q.y);}
 void main(){
   vec2 p=vec2(gl_FragCoord.x,size.y*Z-gl_FragCoord.y)/Z;
-  vec2 k=down>.5?K.yx:K.xy;
-  float dp=bare>.5?1e3:rbox(p-P.xy,P.zw,P.w),ap=clamp(.5-dp*Z,0.,1.),d=map(p);
+  vec2 k=down>.5?K.yx:K.xy;if(D.z>.3)k=mix(k,D.xy,smoothstep(-6.,6.,rbox(p-K.xy,K.zw,min(K.z,K.w))-length(p-D.xy)+D.z));
+  float dp=bare>.5?1e3:rbox(p-P.xy,P.zw,min(P.w,39.)),ap=clamp(.5-dp*Z,0.,1.),d=map(p);
   if(ap<=0.&&d>2.){gl_FragColor=vec4(0.);return;}
   vec3 col=vec3(1.,.5,.1)*exp(-max(d-(p.y-P.y)*.07,0.)*.17)*.26;                     // light that falls through onto the black
   float word=texture2D(words,p/size).r*ink;col=mix(col,vec3(.70,.67,.64),word);
@@ -128,7 +133,7 @@ void main(){
   }
   gl_FragColor=vec4(col,a)*fade;}`;
 
-type Uniform = 'bare' | 'R' | 'down' | 'size' | 'Z' | 'T' | 'boil' | 'neck' | 'fade' | 'ink' | 'P' | 'K' | 'N' | 'V' | 'B' | 'A' | 'L' | 'words';
+type Uniform = 'bare' | 'R' | 'down' | 'size' | 'Z' | 'T' | 'boil' | 'neck' | 'fade' | 'ink' | 'P' | 'K' | 'N' | 'V' | 'D' | 'B' | 'A' | 'L' | 'words';
 
 /** A graphics context that can draw honey. The overlay has its own. All the small honey in the main window shares one
  *  and copies its picture out: a page may hold only 16 of them, and each has to prepare the shader again. */
@@ -192,7 +197,7 @@ class Pot {
       [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE],
     ])
       gl.texParameteri(gl.TEXTURE_2D, k, v);
-    for (const n of ['down', 'bare', 'R', 'size', 'Z', 'T', 'boil', 'neck', 'fade', 'ink', 'P', 'K', 'N', 'V', 'L', 'words'] as Uniform[]) this.at[n] = gl.getUniformLocation(program, n);
+    for (const n of ['down', 'bare', 'R', 'size', 'Z', 'T', 'boil', 'neck', 'fade', 'ink', 'P', 'K', 'N', 'V', 'D', 'L', 'words'] as Uniform[]) this.at[n] = gl.getUniformLocation(program, n);
     this.at.B = gl.getUniformLocation(program, 'B[0]');
     this.at.A = gl.getUniformLocation(program, 'A[0]');
     this.gl = gl;
@@ -218,6 +223,12 @@ export class Honey {
   private kx = new Spring(0, 150, 15.5);
   private kw = new Spring(0, 220, 20);
   private kh = new Spring(0, 220, 20);
+  private ky = new Spring(43, 230, 21);
+  private tx = new Spring(0, 260, 26);
+  private ty = new Spring(0, 260, 26);
+  private tr = new Spring(0, 260, 22);
+  private strand = 0; // between the tick and the falling drop
+  private moving = 0; // seconds: the honey goes from one row to the other, and everything that trails keeps up
   private vx = new Spring(0, 150, 20);
   private vl = new Spring(4, 150, 20);
   private vw = new Spring(-1, 170, 22);
@@ -290,7 +301,25 @@ export class Honey {
       return this.wake();
     }
     this.measure();
+    this.ky.t = next.y ?? 14 + Math.min(58, next.pill[1]) / 2;
+    if (!now && this.show.x < 0.05) this.ky.snap(this.ky.t);
     const cy = this.cy();
+    if (next.tick) {
+      if (!now?.tick) {
+        // The rolling drop leaves its tick behind and falls.
+        this.tx.snap(now ? this.kx.x : next.tick.x);
+        this.ty.snap(cy);
+        this.tr.snap(now ? 7 : 0);
+        this.strand = 1;
+      }
+      [this.tx.t, this.ty.t, this.tr.t] = [next.tick.x, next.tick.y, next.tick.r];
+    } else {
+      this.tr.snap(0);
+    }
+    if (!!next.tick !== !!now?.tick) this.moving = 0.4;
+    // Falls like a drop, but is back up before the smaller pill closes above it.
+    [this.ky.k, this.ky.c] = next.tick ? [230, 21] : [480, 42];
+    if (this.calm) for (const o of [this.ky, this.tx, this.ty, this.tr]) o.snap(o.t);
     if (!now && !this.opt.bare && this.show.x < 0.05) {
       // Out of nothing: a short pill with a thread of honey that opens up.
       this.pw.snap(next.pill[0] * 0.6);
@@ -391,6 +420,11 @@ export class Honey {
     return [Math.min(...parts.map(([x, r]) => x - r)), Math.max(...parts.map(([x, r]) => x + r))];
   }
 
+  /** How far right honey still covers the line with the tick. */
+  cover() {
+    return Math.max(this.tx.x + this.tr.x, Math.abs(this.ky.x - this.ty.x) < 24 ? this.kx.x + this.kw.x : 0);
+  }
+
   /** A single drop next to a message (not the slider, not a control). */
   private get badge() {
     return this.s?.kind === 'drop' && !this.s.words && !this.opt.bare;
@@ -412,7 +446,7 @@ export class Honey {
   }
 
   private cy() {
-    if (!this.opt.bare) return 14 + Math.min(58, this.ph.x) / 2;
+    if (!this.opt.bare) return this.ky.x;
     return (this.opt.down ? this.W : this.H) / 2;
   }
 
@@ -450,16 +484,23 @@ export class Honey {
   private resting() {
     if (this.show.t === 0) return this.show.x === 0;
     if (!this.s || this.s.kind !== 'drop' || this.s.busy || this.held !== null) return false;
-    const springs = [this.pw, this.ph, this.kx, this.kw, this.kh, this.lx, this.word, this.vw, ...this.blobs.flatMap((b) => [b.x, b.y, b.r])];
+    const springs = [this.pw, this.ph, this.ky, this.tx, this.ty, this.tr, this.kx, this.kw, this.kh, this.lx, this.word, this.vw, ...this.blobs.flatMap((b) => [b.x, b.y, b.r])];
     return this.boil < 0.01 && springs.every((s) => s.still);
   }
 
   private step(dt: number, now: number) {
     this.T += dt;
+    this.moving = Math.max(0, this.moving - dt);
     const s = this.s;
     const T = this.T;
-    this.word.t = s?.words && Math.abs(this.pw.t - this.pw.x) < 20 ? 1 : 0; // once the pill is wide enough for them
-    for (const o of [this.pw, this.ph, this.show, this.word]) o.step(dt);
+    this.word.t = s?.words && Math.abs(this.pw.t - this.pw.x) < 20 && Math.abs(this.ky.t - this.ky.x) < 9 ? 1 : 0; // once the pill is wide enough for them and the honey is there
+    if (s?.tick) {
+      // It falls as a drop and spreads where it lands.
+      const falling = Math.abs(this.ky.t - this.ky.x) > 13;
+      this.kw.t = falling ? 15 : s.half;
+      this.kh.t = falling ? 15 : s.high ?? s.half;
+    }
+    for (const o of [this.pw, this.ph, this.ky, this.tx, this.ty, this.tr, this.show, this.word]) o.step(dt);
     if (this.show.t === 0 && this.show.x < 0.02) this.show.snap(0); // the last picture is empty: a hidden window keeps it until it's shown again
     if (!s) return;
     const { kx, kw, kh } = this;
@@ -501,14 +542,16 @@ export class Honey {
     const size = s.rooted ? 0 : Math.min(1.4, kw.t / 20, kh.t / 20);
     this.blobs.forEach((b, i) => {
       if (i < TAIL) {
-        b.x.k = this.held !== null ? 200 - i * 20 : this.badge ? 240 - i * 25 : 118 - i * 16;
-        b.x.c = this.badge ? 33 - i * 1.5 : 14.5 - i; // next to a message nothing swings past the drop, over the first letter
+        b.y.k = this.moving ? 420 - i * 30 : 120;
+        b.y.c = this.moving ? 38 : 14;
+        b.x.k = this.held !== null ? 200 - i * 20 : this.moving ? 330 - i * 25 : this.badge ? 240 - i * 25 : 118 - i * 16;
+        b.x.c = this.badge || this.moving ? 33 - i * 1.5 : 14.5 - i; // next to a message nothing swings past the drop, over the first letter
         b.x.t = kx.x;
         b.y.t = cy + Math.sin(i * 2.4) * 1.5 * size;
         b.r.t = voice ? 0 : (s.kind === 'work' ? 8.5 - i * 0.9 : (12.5 - i * 1.5) * size);
       } else {
-        b.x.k = b.y.k = this.badge ? 240 : 95;
-        b.x.c = b.y.c = this.badge ? 32 : 9;
+        b.x.k = b.y.k = this.moving ? 330 : this.badge ? 240 : 95;
+        b.x.c = b.y.c = this.badge || this.moving ? 32 : 9;
         b.y.t = cy;
         if (voice) {
           b.x.t = b.x.x;
@@ -564,7 +607,7 @@ export class Honey {
       canvas.height = Math.round(H * z);
     }
     const cy = this.cy();
-    this.print(gl, z, 14 + Math.min(58, this.ph.t) / 2);
+    this.print(gl, z, this.ky.t);
     const speed = clamp(Math.abs(kx.v) / 1300);
     // The pill closes behind the honey, never over it.
     const [left, right] = this.badge ? this.span() : [W / 2, W / 2];
@@ -572,6 +615,7 @@ export class Honey {
     const flow = s?.rooted ? 0 : speed;
     const w = Math.max(0, kw.x + Math.min(kw.x, 60) * flow * 0.34);
     const h = Math.max(0, kh.x - Math.min(kh.x, 24) * flow * 0.26);
+    const fall = s?.tick ? clamp(Math.abs(this.ky.v) / 700) : 0; // stretched while it falls
     const voice = s?.kind === 'voice';
     // Inside the drop a blob adds nothing, so the resting shape stays clean.
     const blobs = this.blobs.flatMap((b, i) => {
@@ -590,6 +634,9 @@ export class Honey {
     if (gap < 12) this.neck = 1;
     const thick = voice || s?.rooted ? 0 : this.neck * Math.max(0, Math.min(1.4, kw.t / 20, kh.t / 20) * 8.5 * (1 - gap / 108));
 
+    const far = Math.hypot(Math.max(0, Math.abs(kx.x - this.tx.x) - w), cy - this.ty.x);
+    if (far > 40) this.strand = 0;
+
     const from = this.pot.canvas;
     if (this.out) {
       if (from.width < canvas.width) from.width = canvas.width;
@@ -603,12 +650,14 @@ export class Honey {
     gl.uniform1f(at.Z, z);
     gl.uniform1f(at.T, this.T % 1000);
     gl.uniform1f(at.boil, this.boil);
-    gl.uniform1f(at.neck, thick);
+    gl.uniform1f(at.neck, s?.tick ? this.strand * Math.max(0, 7.5 * (1 - far / 46)) : thick);
     gl.uniform1f(at.fade, clamp(this.show.x));
     gl.uniform1f(at.ink, clamp(this.word.x));
     gl.uniform4f(at.P, W / 2, 14 + this.ph.x / 2, pill, this.ph.x / 2);
-    gl.uniform4f(at.K, kx.x, cy, w, h);
-    gl.uniform4f(at.N, kx.x + side * Math.max(0, w - (opt.bare ? 20 : 10)), cy, end.x.x, end.y.x);
+    gl.uniform4f(at.K, kx.x, cy, w * (1 - fall * 0.22), h * (1 + fall * 0.4));
+    gl.uniform4f(at.D, this.tx.x, this.ty.x, Math.max(0, this.tr.x), 0);
+    if (s?.tick) gl.uniform4f(at.N, clamp(this.tx.x, kx.x - w + 6, kx.x + w - 6), cy, this.tx.x, this.ty.x);
+    else gl.uniform4f(at.N, kx.x + side * Math.max(0, w - (opt.bare ? 20 : 10)), cy, end.x.x, end.y.x);
     gl.uniform4f(at.V, this.vx.x, cy, Math.max(1, this.vl.x), Math.max(0, this.vw.x));
     gl.uniform2f(at.L, this.lx.x, -Math.sqrt(1 - this.lx.x * this.lx.x));
     gl.uniform4fv(at.B, blobs);

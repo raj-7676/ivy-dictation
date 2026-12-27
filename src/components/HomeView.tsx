@@ -71,7 +71,7 @@ export const HomeView: React.FC<HomeViewProps> = ({ sessions, userStats, hotkey,
         <section
           className="rounded-2xl px-7 pt-6 pb-5 bg-white/[0.045]"
         >
-          <div className="grid grid-cols-[repeat(3,minmax(max-content,1fr))] gap-6">
+          <div className="grid grid-cols-[repeat(3,minmax(max-content,1fr))] max-sm:flex max-sm:flex-wrap gap-6">
             <Stat value={stats.totalWords.toLocaleString()} label="Words dictated" />
             <Stat value={String(stats.wordsPerMinute)} label="Words per minute" />
             <Stat
@@ -98,7 +98,7 @@ export const HomeView: React.FC<HomeViewProps> = ({ sessions, userStats, hotkey,
           className="w-full flex items-center gap-3 px-7 py-3.5 rounded-2xl text-left transition-colors duration-150 bg-white/[0.045] hover:bg-white/[0.08]"
         >
           <span className="text-[13px] text-white/75">
-            <span className="font-semibold text-white/90">Setup guide</span>&ensp;Your key, GPU or CPU, mic test and privacy
+            <span className="font-semibold text-white/90">Setup guide</span>&ensp;Shortcut, tones, privacy, voice test and performance
           </span>
           <ArrowRight className="w-3.5 h-3.5 text-white/55 ml-auto shrink-0" />
         </button>
@@ -130,7 +130,7 @@ export const HomeView: React.FC<HomeViewProps> = ({ sessions, userStats, hotkey,
                   <p className="flex-1 min-w-0 text-[13px] text-white/80 truncate">
                     {session.preview}
                   </p>
-                  <span className="shrink-0 text-[12px] text-white/55">{session.appTarget}</span>
+                  <span className="shrink-0 max-w-40 truncate text-[12px] text-white/55">{session.appTarget}</span>
                 </div>
               ))}
             </div>

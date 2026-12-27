@@ -26,7 +26,7 @@ function formatDateKey(ms: number): string {
   return `${year}-${month}-${day}`;
 }
 
-export function computeStatsFromUserStats(userStats: UserStats): DictationStats {
+function computeStatsFromUserStats(userStats: UserStats): DictationStats {
   const today = startOfDay(Date.now());
   const recentDaily: { day: number; words: number }[] = [];
 

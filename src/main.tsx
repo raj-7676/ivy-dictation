@@ -1,12 +1,12 @@
 import { Component, ErrorInfo, ReactNode, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
+import { MotionConfig } from 'motion/react';
 import App from './App.tsx';
 import '@fontsource/gabarito/latin-400.css';
 import '@fontsource/gabarito/latin-500.css';
 import '@fontsource/gabarito/latin-600.css';
 import '@fontsource/unbounded/latin-600.css';
 import './index.css';
-import { soundEngine } from './utils/audio';
 
 
 interface Props {
@@ -43,7 +43,6 @@ class RootErrorBoundary extends Component<Props, State> {
             </p>
             <button
               onClick={() => {
-                sessionStorage.clear();
                 window.location.reload();
               }}
               className="px-5 h-10 text-[13px] font-semibold rounded-full bg-[#ff9220] text-[#1f0b00] transition-colors"
@@ -65,14 +64,13 @@ document.addEventListener('contextmenu', (e) => {
   if (!(e.target as HTMLElement | null)?.closest('input, textarea, [contenteditable="true"]')) e.preventDefault();
 });
 
-// Absorb the AudioContext's cold-start cost (audio device init) now,
-// before the launch intro's impact sound needs to fire on time.
-soundEngine.warmUp();
-
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <RootErrorBoundary>
-      <App />
+      {/* Windows' "Animation effects" switched off: nothing moves here either. */}
+      <MotionConfig reducedMotion="user">
+        <App />
+      </MotionConfig>
     </RootErrorBoundary>
   </StrictMode>,
 );

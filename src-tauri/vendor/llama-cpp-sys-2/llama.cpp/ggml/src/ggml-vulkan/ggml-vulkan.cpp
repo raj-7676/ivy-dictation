@@ -2340,6 +2340,15 @@ struct ggml_backend_vk_context {
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
     bool almost_ready_fence_pending {};
+    // IVY PATCH: lets other programs onto the graphics card in between (see ggml_vk_pace)
+    std::vector<vk::Fence> pace;
+    std::vector<bool> pace_pending;
+    size_t pace_at {};
+    double pace_ms {};
+    std::chrono::steady_clock::time_point pace_since {}; // when this pass began
+    std::chrono::steady_clock::time_point pace_last {};  // when the last piece was handed over
+    bool pace_slow {};                                   // the pass before this one took longer than `pace_ms`
+    uint32_t pace_nodes {16};                            // size of a piece, follows the speed of the card
     // Set before op_add and unset after op_rms_norm to indicate that the add should
     // write partial sums to accumulate the square of the vector components
     bool do_add_rms_partials_offset_calculation;
@@ -7603,6 +7612,14 @@ static void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
 
     ctx->fence = ctx->device->device.createFence({});
     ctx->almost_ready_fence = ctx->device->device.createFence({});
+    if (const char * in_flight = getenv("GGML_VK_MAX_IN_FLIGHT")) { // IVY PATCH
+        ctx->pace_pending.resize(std::min(std::stoul(in_flight), 64ul));
+        for (size_t i = 0; i < ctx->pace_pending.size(); i++) {
+            ctx->pace.push_back(ctx->device->device.createFence({}));
+        }
+        const char * ms = getenv("GGML_VK_MAX_BUSY_MS");
+        ctx->pace_ms = ms ? std::stod(ms) : 0.0;
+    }
 
     ctx->compute_cmd_pool.init(ctx->device, ctx->device->compute_queue.get());
     if (ctx->device->async_use_transfer_queue) {
@@ -9523,7 +9540,8 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     const bool y_non_contig = !ggml_vk_dim01_contiguous(src1);
 
     const bool f16_f32_kernel = src1->type == GGML_TYPE_F32;
-    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_should_use_mmvq(ctx->device, ne01, ne11, ne10, src0->type);
+    bool quantize_y = ctx->device->integer_dot_product && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && ggml_vk_should_use_mmvq(ctx->device, ne01, ne11, ne10, src0->type) &&
+                      !(ne11 > 1 && ggml_get_op_params_i32(dst, 0) == GGML_PREC_F32); // IVY PATCH: 8-bit inputs are not full precision
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;
@@ -10031,7 +10049,10 @@ static void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, c
         ggml_vk_mul_mat_vec_nc_f16_f32(ctx, subctx, cgraph, node_idx);
     // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
     // when ne12 and ne13 are one.
-    } else if ((dst->ne[1] == 1 || (dst->ne[1] <= mul_mat_vec_max_cols && src1->ne[2] * src1->ne[3] == 1)) &&
+    // IVY PATCH: not for a few columns that ask for full precision on a card with matrix units: those are exact there,
+    // and twice as fast as mul_mat_vec without its 8-bit inputs (RTX 4060, 8 columns: 14.5 ms a pass instead of 26).
+    } else if ((dst->ne[1] == 1 || (dst->ne[1] <= mul_mat_vec_max_cols && src1->ne[2] * src1->ne[3] == 1 &&
+                                    !(ctx->device->coopmat2 && ggml_get_op_params_i32(dst, 0) == GGML_PREC_F32))) &&
                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || ggml_is_quantized(src0->type))) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
     } else {
@@ -15698,6 +15719,44 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
     return true;
 }
 
+// IVY PATCH: some cards work through all that one program has handed them before they turn to another program, whatever
+// the priorities say, and one pass of the model takes a small card over 100 ms. So never hand over more than
+// `pace.size()` pieces ahead, and where a pass takes longer than `pace_ms` wait before each piece until the card has run
+// dry: that is when it lets the others in. A fast card is through with the pass before that and loses nothing. The pieces are as large
+// as the card does in 1.5 to 4 ms, measured as it goes. Returns the fence for the next piece.
+static vk::Fence ggml_vk_pace(ggml_backend_vk_context * ctx) {
+    auto wait = [&](size_t i) {
+        if (ctx->pace_pending[i]) {
+            VK_CHECK(ctx->device->device.waitForFences({ ctx->pace[i] }, true, UINT64_MAX), "pace fence", ctx->device);
+            ctx->device->device.resetFences({ ctx->pace[i] });
+            ctx->pace_pending[i] = false;
+        }
+    };
+    const size_t k = ctx->pace_at++ % ctx->pace.size();
+    wait(k);
+    auto now = std::chrono::steady_clock::now();
+    if (ctx->pace_since == std::chrono::steady_clock::time_point{}) {
+        ctx->pace_since = now;
+    } else {
+        using ms = std::chrono::duration<double, std::milli>;
+        if (ctx->pace_ms > 0 && (ctx->pace_slow || ms(now - ctx->pace_since).count() > ctx->pace_ms)) {
+            for (size_t i = 0; i < ctx->pace.size(); i++) {
+                wait(i);
+            }
+            now = std::chrono::steady_clock::now();
+        }
+        const double piece = ms(now - ctx->pace_last).count();
+        if (piece > 4.0) {
+            ctx->pace_nodes = std::max(ctx->pace_nodes / 2, 1u);
+        } else if (piece < 1.5) {
+            ctx->pace_nodes = std::min(ctx->pace_nodes * 2, ctx->device->max_nodes_per_submit);
+        }
+    }
+    ctx->pace_last = now;
+    ctx->pace_pending[k] = true;
+    return ctx->pace[k];
+}
+
 static void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, ggml_tensor * tensor, int tensor_idx, bool almost_ready = false) {
     GGML_UNUSED(cgraph);
     GGML_UNUSED(tensor);
@@ -15723,9 +15782,11 @@ static void ggml_vk_compute_forward(ggml_backend_vk_context * ctx, ggml_cgraph *
 
         if (ctx->device->serialize_submissions) {
             ggml_vk_submit(subctx, ctx->fence);
-        } else if (almost_ready && !ctx->almost_ready_fence_pending) {
+        } else if (almost_ready && !ctx->almost_ready_fence_pending && ctx->pace.empty()) {
             ggml_vk_submit(subctx, ctx->almost_ready_fence);
             ctx->almost_ready_fence_pending = true;
+        } else if (!ctx->pace.empty()) {
+            ggml_vk_submit(subctx, ggml_vk_pace(ctx));
         } else {
             ggml_vk_submit(subctx, {});
         }
@@ -15818,6 +15879,14 @@ static void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
 
     ctx->device->device.destroyFence(ctx->fence);
     ctx->device->device.destroyFence(ctx->almost_ready_fence);
+    for (size_t i = 0; i < ctx->pace.size(); i++) { // IVY PATCH
+        if (ctx->pace_pending[i]) {
+            (void) ctx->device->device.waitForFences({ ctx->pace[i] }, true, UINT64_MAX);
+        }
+        ctx->device->device.destroyFence(ctx->pace[i]);
+    }
+    ctx->pace.clear();
+    ctx->pace_pending.clear();
 
     for (auto& pool : ctx->descriptor_pools) {
         ctx->device->device.destroyDescriptorPool(pool);
@@ -16366,6 +16435,10 @@ static void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         }
         if (!ctx->device->serialize_submissions) {
             ggml_vk_wait_for_fence(ctx);
+        }
+        if (ctx->pace_since != std::chrono::steady_clock::time_point{}) { // IVY PATCH
+            ctx->pace_slow = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ctx->pace_since).count() > ctx->pace_ms;
+            ctx->pace_since = {};
         }
         ctx->submit_pending = false;
         if (cmd_buf) {
@@ -17304,10 +17377,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
         bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
-        bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
+        bool submit = (submitted_nodes >= (ctx->pace.empty() ? ctx->device->max_nodes_per_submit : ctx->pace_nodes)) || // IVY PATCH
                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
                       (i + ctx->num_additional_fused_ops >= last_node) ||
-                      (almost_ready && !ctx->almost_ready_fence_pending);
+                      (almost_ready && !ctx->almost_ready_fence_pending && ctx->pace.empty());
 
         bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
 

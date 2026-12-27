@@ -1,4 +1,0 @@
-[env]
-CMAKE_GENERATOR = "Ninja"
-_CL_ = "/FS"
-CL = "/FS"

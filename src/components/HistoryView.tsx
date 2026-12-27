@@ -46,8 +46,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
   const [menuId, setMenuId] = useState<string | null>(null);
   const [isClearingAll, setIsClearingAll] = useState(false);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
-  useEscape(menuId !== null, () => setMenuId(null));
-  useEscape(showClearConfirm, () => setShowClearConfirm(false));
+  useEscape(menuId !== null, () => {
+    document.getElementById(`more-${menuId}`)?.focus();
+    setMenuId(null);
+  });
   const [toast, setToast] = useState<string | null>(null);
   useEffect(() => {
     if (!toast) return;
@@ -159,9 +161,8 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
   const DUPLICATE_WINDOW_MS = 10 * 60 * 1000;
   const DUPLICATE_SIMILARITY = 0.6;
   const wordSet = (text: string) =>
-    new Set(text.toLowerCase().split(/\s+/).map((w) => w.replace(/[^a-z0-9']/g, '')).filter(Boolean));
+    new Set(text.toLowerCase().split(/\s+/).map((w) => w.replace(/[^\p{L}\p{M}\p{N}']/gu, '')).filter(Boolean));
   const jaccard = (a: Set<string>, b: Set<string>) => {
-    if (a.size === 0 && b.size === 0) return 1;
     let inter = 0;
     a.forEach((w) => { if (b.has(w)) inter++; });
     const union = a.size + b.size - inter;
@@ -235,6 +236,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search transcripts"
+            aria-label="Search transcripts"
             className="w-full rounded-xl bg-white/[0.06] text-white placeholder:text-white/50 outline-none focus:bg-white/[0.09] transition-colors duration-150 h-11 pl-10 pr-3 text-[14px]"
           />
         </div>
@@ -331,6 +333,12 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                         {isExpanded ? session.fullTranscript : session.preview}
                       </p>
                     )}
+                    {/* What a click on the row does, for the keyboard: it shows when Tab gets there. */}
+                    {!transcriptionFailed && (
+                      <button type="button" aria-expanded={isExpanded} className="sr-only focus:not-sr-only text-[12px] text-white/70">
+                        {isExpanded ? 'Show less' : 'Show all of it'}
+                      </button>
+                    )}
 
                     <div className="flex items-center gap-2 mt-2">
                       <span className="text-[12px] text-white/55">{session.appTarget}</span>
@@ -391,6 +399,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                     <div className="relative">
                       <button
                         id={`more-${session.id}`}
+                        aria-expanded={menuOpen}
                         onClick={() => setMenuId(menuOpen ? null : session.id)}
                         title="More options"
                         className="p-2 rounded-xl text-white/55 hover:text-white hover:bg-white/[0.08] transition-colors duration-150"
@@ -513,6 +522,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
 
       {toast && (
         <div
+          role="status"
           className="absolute bottom-5 left-1/2 -translate-x-1/2 px-4 py-2.5 rounded-xl text-[13px] text-white/90 shadow-lg"
           style={{ backgroundColor: '#1d1916', border: '1px solid rgba(255,255,255,0.12)' }}
         >
@@ -520,24 +530,20 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
         </div>
       )}
 
-      {/* Clear-all confirmation — a real in-app modal matching the rest of
-          Ivy's UI, not window.confirm()'s bare OS dialog */}
+      {/* A real dialog of the browser's, in Ivy's look: Esc closes it, and the keyboard stays in it. */}
       {showClearConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 animate-in fade-in duration-200">
-          <div
-            className="w-full max-w-md p-6 rounded-2xl shadow-[0_30px_70px_-15px_rgba(0,0,0,0.95)]"
-            style={{ backgroundColor: '#1d1916' }}
-          >
-            <div className="flex items-center gap-3.5 mb-2">
-                            <div>
-                <h3 className="text-[16px] font-semibold text-white/95 tracking-tight">
-                  Clear all transcriptions?
-                </h3>
-                <p className="text-[12px] text-white/55 mt-0.5">
-                  {sessions.length} transcript{sessions.length === 1 ? '' : 's'} and their recordings
-                </p>
-              </div>
-            </div>
+        <dialog
+          ref={(d) => void (d && !d.open && d.showModal())}
+          onClose={() => setShowClearConfirm(false)}
+          aria-labelledby="clear-all-title"
+          className="m-auto w-[calc(100%-2rem)] max-w-md p-6 rounded-2xl text-white bg-[#1d1916] shadow-[0_30px_70px_-15px_rgba(0,0,0,0.95)] backdrop:bg-black/80"
+        >
+            <h2 id="clear-all-title" className="text-[16px] font-semibold text-white/95 tracking-tight">
+              Clear all transcriptions?
+            </h2>
+            <p className="text-[12px] text-white/55 mt-0.5">
+              {sessions.length} transcript{sessions.length === 1 ? '' : 's'} and their recordings
+            </p>
 
             <p className="text-[13px] text-white/70 leading-relaxed mt-3">
               This deletes every transcript and every saved recording right now. This can't be undone.
@@ -559,8 +565,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ sessions, onDeleteSess
                 {isClearingAll ? 'Clearing…' : 'Delete everything'}
               </button>
             </div>
-          </div>
-        </div>
+        </dialog>
       )}
     </div>
   );

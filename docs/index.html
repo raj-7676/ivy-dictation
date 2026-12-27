@@ -25,11 +25,7 @@
    "sameAs": ["https://apps.microsoft.com/detail/9P420N80LXQJ", "https://github.com/raj-7676/ivy-dictation", "https://huggingface.co/raj7676/ivy-dictation"]}
   </script>
   <link rel="icon" href="ivy-mark.svg" type="image/svg+xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Syne:wght@700;800&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="https://unpkg.com/@phosphor-icons/web@2.1.1/src/regular/style.css">
-  <link rel="stylesheet" href="https://unpkg.com/@phosphor-icons/web@2.1.1/src/fill/style.css">
+  <link rel="stylesheet" href="fonts/fonts.css">
   <style>
     /* Ivy is a dark-only brand (the app has no light theme), so the page is locked to dark.
        Shape rule: buttons and chips are full pills, panels are 20px, small insets 12px. */
@@ -41,7 +37,7 @@
       --line-2: rgba(255, 255, 255, 0.14);
       --text: #efedf2;
       --muted: #a29dab;
-      --dim: #6f6a78;
+      --dim: #827d8c;
       --accent: #ff6b00;
       --accent-2: #ff8a33;
       --accent-soft: rgba(255, 107, 0, 0.10);
@@ -363,7 +359,7 @@
           <video id="film" preload="none" poster="ivy-film-poster.webp" playsinline>
             <source src="ivy-trailer.mp4" type="video/mp4">
           </video>
-          <button class="play" id="play" aria-label="Play the Ivy trailer"><span><i class="ph-fill ph-play"></i>Watch the trailer</span></button>
+          <button class="play" id="play"><span><i class="ph-fill ph-play"></i>Watch the trailer</span></button>
         </div>
       </div>
     </section>
@@ -420,7 +416,7 @@
           <div class="cell reveal" style="--i:2">
             <i class="ph ph-game-controller ico"></i>
             <h3>Polite with your PC</h3>
-            <p>Sleeps while you game or watch full-screen video. Moves to the CPU on battery.</p>
+            <p>Leaves the graphics card to your games. Uses only the processor on battery.</p>
           </div>
         </div>
       </div>
@@ -471,7 +467,7 @@
         </div>
         <p class="cmd-note reveal" style="--i:3">Windows link opens the Microsoft Store. Prefer a setup file? <a href="https://github.com/raj-7676/ivy-dictation/releases/latest">Get it from GitHub</a>.<br>Android button gets the 64-bit app. 32-bit phone? <a href="https://github.com/raj-7676/ivy-dictation/releases/download/android-v1.0.5-32bit/Ivy-Dictation-1.0.5-32bit-experimental.apk"><i class="ph-fill ph-android-logo"></i> Ivy for 32-bit (experimental)</a>, might not work properly.</p>
         <div class="cmd reveal" style="--i:3">
-          <code id="cmd"><span>irm</span> https://raw.githubusercontent.com/raj-7676/ivy-dictation/main/install.ps1 <span>| iex</span></code>
+          <code id="cmd" tabindex="0"><span>irm</span> https://raw.githubusercontent.com/raj-7676/ivy-dictation/main/install.ps1 <span>| iex</span></code>
           <button class="copy" id="copy" type="button"><i class="ph ph-copy"></i><span>Copy</span></button>
         </div>
         <p class="cmd-note reveal">Or install on Windows from PowerShell with one command.</p>

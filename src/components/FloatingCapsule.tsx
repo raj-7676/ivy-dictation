@@ -35,12 +35,17 @@ interface FloatingCapsuleProps {
   onTone?: (tone: TextTone) => void;
   /** The pointer is over the slider: it stays open. */
   onHold?: (held: boolean) => void;
+  /** The pointer is over this tone, or over none (''). */
+  onAim?: (tone: TextTone | '') => void;
 }
 
 const W = 440; // the window (lib.rs spawn_capsule_window)
 const TOP = 14; // room above the pill for droplets
 const H = 54;
 const TALL = 78; // while listening: honey over the whole width, the time and the app below it (Yash, 2026-12-24)
+// Pasted and the slider at once (Yash, 2026-12-25: waiting for "Pasted" to go took too long): the tick's line on top,
+// the slider below it. Heights of the pill, of the middle of both rows, and half a tick.
+const BOTH = { pill: 104, line: 39, slider: 88, tick: 11 };
 const TONES: { id: TextTone; label: string }[] = [
   { id: 'original', label: 'Original' },
   { id: 'grammar', label: 'Grammar' },
@@ -85,6 +90,7 @@ export const FloatingCapsule: React.FC<FloatingCapsuleProps> = ({
   onCancel,
   onTone,
   onHold,
+  onAim,
 }) => {
   const canvas = useRef<HTMLCanvasElement>(null);
   const honey = useRef<Honey | null>(null);
@@ -119,11 +125,12 @@ export const FloatingCapsule: React.FC<FloatingCapsuleProps> = ({
     return () => clearInterval(timer);
   }, [mode, take]);
 
+  const pastedTo = activeApp ? `Pasted to ${activeApp}` : 'Pasted';
   // A message with an icon in the drop, or null for the states with their own layout.
   const badge: { icon: BadgeIcon; text: React.ReactNode } | null =
     mode === 'pasted' || mode === 'manual-pasted'
       ? pasted
-        ? { icon: 'tick', text: activeApp ? `Pasted to ${activeApp}` : 'Pasted' }
+        ? { icon: 'tick', text: pastedTo }
         : mode === 'manual-pasted'
         ? { icon: 'alert', text: "Couldn't paste there, copied instead" }
         : { icon: 'alert', text: `Couldn't paste automatically. Press ${manualPasteHotkey} to paste it` }
@@ -157,6 +164,8 @@ export const FloatingCapsule: React.FC<FloatingCapsuleProps> = ({
   const width = badge ? 48 + rowWidth + 20 : mode === 'tone' ? 378 : 360;
   const left = (W - width) / 2;
   const right = left + width;
+  const line = W / 2 - (BOTH.tick * 2 + 8 + rowWidth) / 2; // where the tick and its text begin, both in the middle
+  const words = line + BOTH.tick * 2 + 8;
   const at = TONES.findIndex((t) => t.id === (writing ?? tone));
   const listening = mode === 'recording' || mode === 'transcribing';
   const scene: HoneyScene | null =
@@ -165,16 +174,17 @@ export const FloatingCapsule: React.FC<FloatingCapsuleProps> = ({
       : badge
       ? { pill: [width, H], kind: 'drop', x: left + 24, half: 14, high: 14 }
       : mode === 'tone'
-      ? { pill: [width, H + 4], kind: 'drop', x: column(at), half: 49, high: 20, busy: !!writing, words: TONES.map((t, i) => ({ text: t.label, x: column(i) })) }
+      ? { pill: [width, BOTH.pill], kind: 'drop', x: column(at), y: BOTH.slider, half: 49, high: 19, tick: { x: line + BOTH.tick, y: BOTH.line, r: BOTH.tick }, busy: !!writing, words: TONES.map((t, i) => ({ text: t.label, x: column(i) })) }
       : { pill: [width, TALL], kind: mode === 'recording' ? 'voice' : 'work', x: W / 2, half: width / 2 - (mode === 'recording' ? 26 : 62) };
   // A message appears only where the honey has already rolled past, never on top of it.
   uncover.current = () => {
-    const covered = (honey.current?.span()[1] ?? 0) + 4 - (left + 48);
+    const h = honey.current;
+    const covered = mode === 'tone' ? (h?.cover() ?? 0) + 5 - words : (h?.span()[1] ?? 0) + 4 - (left + 48);
     if (row.current) row.current.style.clipPath = drawn && covered > 0 ? `inset(-8px -8px -8px ${covered}px)` : 'none';
   };
   const key = JSON.stringify(scene);
   useLayoutEffect(() => {
-    if (!badge || rowWidth) honey.current?.scene(scene);
+    if ((!badge && mode !== 'tone') || rowWidth) honey.current?.scene(scene);
     uncover.current();
   }, [key]);
 
@@ -212,10 +222,13 @@ export const FloatingCapsule: React.FC<FloatingCapsuleProps> = ({
       <canvas ref={canvas} className={`absolute inset-0 w-full h-full ${drawn ? '' : 'invisible'}`} />
       {!drawn && scene && (
         <>
-          <div className="absolute rounded-full bg-black border border-[#5a3a12]" style={{ left, top: TOP, width, height: scene.pill[1] }} />
+          <div className="absolute rounded-[39px] bg-black border border-[#5a3a12]" style={{ left, top: TOP, width, height: scene.pill[1] }} />
+          {scene.tick && (
+            <div className="absolute rounded-full bg-[#FFA133]" style={{ left: line, top: BOTH.line - BOTH.tick, width: BOTH.tick * 2, height: BOTH.tick * 2 }} />
+          )}
           <div
             className={`absolute rounded-full bg-[#FFA133] transition-[left,width] duration-200 ${scene.kind === 'drop' && !scene.busy ? '' : 'animate-pulse'}`}
-            style={{ left: scene.x - scene.half, width: scene.half * 2, top: TOP + Math.min(58, scene.pill[1]) / 2 - (scene.high ?? 4), height: (scene.high ?? 4) * 2 }}
+            style={{ left: scene.x - scene.half, width: scene.half * 2, top: (scene.y ?? TOP + Math.min(58, scene.pill[1]) / 2) - (scene.high ?? 4), height: (scene.high ?? 4) * 2 }}
           />
         </>
       )}
@@ -281,13 +294,30 @@ export const FloatingCapsule: React.FC<FloatingCapsuleProps> = ({
         )}
 
         {mode === 'tone' && (
+          <motion.div key={`pasted${take}`} {...fade} className="absolute inset-0">
+            <motion.span
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              transition={{ duration: 0.12, delay: 0.17 }} // once the honey is there to carry it
+              className="absolute flex items-center justify-center text-[#1f0b00]"
+              style={{ left: line, top: BOTH.line - BOTH.tick, width: BOTH.tick * 2, height: BOTH.tick * 2, scale: 0.85 }}
+            >
+              <Icon icon="tick" />
+            </motion.span>
+            <div ref={row} className="absolute w-max max-w-[300px] flex items-center text-[13px] font-semibold" style={{ left: words, top: BOTH.line - 12, height: 24 }}>
+              <span className="truncate">{pastedTo}</span>
+            </div>
+          </motion.div>
+        )}
+
+        {mode === 'tone' && (
           <motion.div
             key="tone"
             role="radiogroup"
             aria-label="Rewrite what you just dictated"
             {...fade}
             className="absolute cursor-pointer touch-none"
-            style={{ left, top: TOP, width, height: H + 4 }}
+            style={{ left, top: BOTH.slider - 29, width, height: 58 }}
             onPointerEnter={() => onHold?.(true)}
             onPointerLeave={() => onHold?.(false)}
             onPointerDown={(e) => {
@@ -319,6 +349,8 @@ export const FloatingCapsule: React.FC<FloatingCapsuleProps> = ({
                 aria-label={t.label}
                 className={`absolute inset-y-0 flex items-center justify-center text-[14px] font-semibold ${drawn ? 'opacity-0' : i === at ? 'text-[#1f0b00]' : 'text-white/70'}`}
                 style={{ left: column(i) - left - 59, width: 118 }}
+                onPointerEnter={() => onAim?.(t.id)}
+                onPointerLeave={() => onAim?.('')}
               >
                 {t.label}
               </div>

@@ -3,9 +3,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { ChevronDown, Check } from 'lucide-react';
 import { HoneyButton, HoneySlider, HoneySwitch, HoneyTabs, Keys } from './HoneyControls';
-import { SettingsConfig, HardwareMode, HardwareStatus } from '../types';
-import { ModeMatrix, modeCombo } from './ModeMatrix';
-import { RewriteModel } from './ModelDownload';
+import { SettingsConfig } from '../types';
+import { WhereIvyRuns } from './WhereIvyRuns';
 import { useEscape } from '../utils/useEscape';
 
 interface SettingsViewProps {
@@ -66,8 +65,8 @@ const UpdatesControl: React.FC = () => {
     );
   return (
     <div className="flex items-center gap-3">
-      {st.s === 'current' && <span className="text-[12px] text-emerald-400">Up to date (v{st.current})</span>}
-      {st.s === 'error' && <span className="text-[12px] text-amber-300 max-w-[220px]">{st.msg}</span>}
+      {st.s === 'current' && <span role="status" className="text-[12px] text-emerald-400">Up to date (v{st.current})</span>}
+      {st.s === 'error' && <span role="alert" className="text-[12px] text-amber-300 max-w-[220px]">{st.msg}</span>}
       {st.s === 'downloading' && (
         <span className="text-[12px] text-white/70">
           {`Downloading ${st.pct}%… Ivy restarts by itself.`}
@@ -144,60 +143,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [micDropdownOpen, setMicDropdownOpen] = useState(false);
   const [mics, setMics] = useState<string[]>([]);
   const [micsBlocked, setMicsBlocked] = useState(false);
-  const [pendingModeSwitch, setPendingModeSwitch] = useState<HardwareMode | null>(null);
-  const [isRestarting, setIsRestarting] = useState(false);
   useEscape(micDropdownOpen, () => setMicDropdownOpen(false));
-  useEscape(!!pendingModeSwitch && !isRestarting, () => setPendingModeSwitch(null));
-  const [hardwareStatus, setHardwareStatus] = useState<HardwareStatus>({
-    activeEngine: 'cpu',
-    configuredMode: settings.hardwareMode || 'gpu',
-    gpuName: 'Detecting...',
-    gpuUsagePercent: 0,
-    vramUsedMb: 0,
-    vramTotalMb: 0,
-    isEvicted: false,
-    onBattery: false,
-  });
-
-  const loadHardwareStatus = useCallback(async () => {
-    try {
-      const status = await invoke<HardwareStatus>('get_hardware_status');
-      setHardwareStatus(status);
-    } catch {
-      // Fallback if command not ready
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadHardwareStatus();
-    const interval = setInterval(() => {
-      void loadHardwareStatus();
-    }, 1000);
-
-    let batteryRef: any = null;
-    let handleBatteryChange: (() => void) | null = null;
-
-    if (typeof navigator !== 'undefined' && 'getBattery' in navigator) {
-      (navigator as any)
-        .getBattery()
-        .then((bat: any) => {
-          batteryRef = bat;
-          handleBatteryChange = () => {
-            void loadHardwareStatus();
-          };
-          bat.addEventListener('chargingchange', handleBatteryChange);
-        })
-        .catch(() => {});
-    }
-
-    return () => {
-      clearInterval(interval);
-      if (batteryRef && handleBatteryChange) {
-        batteryRef.removeEventListener('chargingchange', handleBatteryChange);
-      }
-    };
-  }, [loadHardwareStatus]);
-
   // Real devices from the OS, via the same cpal host the Rust backend
   // actually records from — not the browser's WebRTC device list, which
   // could name a different device than the one dictation really uses. An
@@ -232,34 +178,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   // there is to "grant access" from this screen.
   const grantMicAccess = () => void loadMics();
 
-  // No process restart: the STT engine already reloads itself in the
-  // requested mode on the very next dictation (`stt::engine()` compares
-  // the loaded engine's `is_gpu` against the setting and swaps if it
-  // differs — see `src-tauri/src/stt.rs`). `apply_hardware_mode` just
-  // unloads both engines now so the old one's VRAM/RAM is freed
-  // immediately instead of sitting there until that next dictation.
-  // A prior version called `restart_app` (kills and relaunches the whole
-  // process) here, but Tauri's `app.restart()` races the single-instance
-  // plugin's OS mutex on Windows: the new process can see the old one
-  // still holding it and just refocus that stale window instead of
-  // actually relaunching, so the "restart" sometimes silently did nothing.
-  const handleConfirmModeSwitch = async () => {
-    if (!pendingModeSwitch) return;
-    setIsRestarting(true);
-    try {
-      // One save only: a second save_settings within 100ms hits the backend
-      // rate limit, throws, and skips apply_hardware_mode below.
-      onUpdateSettings({ hardwareMode: pendingModeSwitch });
-      await invoke('apply_hardware_mode');
-    } catch (e) {
-      console.error('Failed to apply hardware mode:', e);
-    } finally {
-      setIsRestarting(false);
-      setPendingModeSwitch(null);
-    }
-  };
-
-  const effectiveMode: HardwareMode = hardwareStatus.onBattery || hardwareStatus.isEvicted ? 'cpu' : settings.hardwareMode || 'gpu';
   const chipStyle = {
     backgroundColor: 'rgba(255,255,255,0.07)',
   };
@@ -313,12 +231,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           >
             <Keys combo="Alt + V" />
           </Row>
-          <Row
-            title="Grammar and Formal"
-            description="After each paste, a small slider lets you fix the grammar or make the text formal. Formal works in English. It all runs on this PC."
-          >
-            <RewriteModel />
-          </Row>
           <Row title="Microphone" description="The input Ivy records from.">
             {micsBlocked || mics.length === 0 ? (
               <button
@@ -332,6 +244,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="relative">
                 <button
                   id="mic-select-dropdown"
+                  aria-expanded={micDropdownOpen}
                   onClick={() => {
                     if (!micDropdownOpen) void loadMics();
                     setMicDropdownOpen(!micDropdownOpen);
@@ -350,7 +263,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <>
                 <div className="fixed inset-0 z-10" onClick={() => setMicDropdownOpen(false)} />
                 <div
-                  className="absolute z-20 top-full right-0 mt-1.5 min-w-full rounded-2xl overflow-hidden py-1"
+                  className="absolute z-20 top-full right-0 mt-1.5 min-w-full max-w-[min(480px,70vw)] rounded-2xl overflow-hidden py-1"
                   style={{
                     backgroundColor: '#1d1916',
                     border: '1px solid rgba(255,255,255,0.1)',
@@ -365,9 +278,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         }}
                         className="w-full flex items-center justify-between gap-4 px-3.5 py-2 text-[12px] text-left text-white/80 hover:bg-white/[0.07] transition-colors duration-150 whitespace-nowrap"
                       >
-                        <span>{mic}</span>
+                        <span className="truncate" title={mic}>{mic}</span>
                         {settings.selectedMic === mic && (
-                          <Check className="w-3.5 h-3.5" style={{ color: `rgb(${ACCENT_RGB})` }} />
+                          <Check className="w-3.5 h-3.5 shrink-0" style={{ color: `rgb(${ACCENT_RGB})` }} />
                         )}
                       </button>
                     ))}
@@ -378,105 +291,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
           </Row>
 
-          {/* Compute Acceleration (GPU vs CPU) */}
-          <div className="py-5 border-t border-white/[0.06]">
-            <div className="flex items-start justify-between gap-6 mb-3">
-              <div className="min-w-0">
-                <div className="text-[15px] font-medium text-white flex items-center gap-2">
-                  <span>Where Ivy runs</span>
-                  <span
-                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[12px] font-medium ${
-                      hardwareStatus.activeEngine === 'gpu'
-                        ? 'text-white/65'
-                        : hardwareStatus.activeEngine === 'evicted'
-                        ? 'text-amber-300'
-                        : 'text-white/65'
-                    }`}
-                  >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        hardwareStatus.activeEngine === 'gpu'
-                          ? 'bg-emerald-400'
-                          : hardwareStatus.activeEngine === 'evicted'
-                          ? 'bg-amber-400'
-                          : 'bg-white/50'
-                      }`}
-                    />
-                    {hardwareStatus.activeEngine === 'gpu'
-                      ? 'GPU Active'
-                      : hardwareStatus.activeEngine === 'evicted'
-                      ? 'On CPU (GPU busy)'
-                      : 'CPU Mode'}
-                  </span>
-                  {hardwareStatus.onBattery && (
-                    <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[12px] font-medium text-white/65">
-                      On battery, so CPU
-                    </span>
-                  )}
+          <div className="py-6">
+            <WhereIvyRuns
+              mode={settings.hardwareMode}
+              onPick={(hardwareMode) => onUpdateSettings({ hardwareMode })}
+              tones={{ on: settings.grammarAndFormal, onChange: (grammarAndFormal) => onUpdateSettings({ grammarAndFormal }) }}
+              title={(line, test) => (
+                <div className="flex items-end justify-between gap-6 mb-5">
+                  <div>
+                    <div className="text-[15px] font-medium text-white">Performance</div>
+                    <p className="text-[13px] text-white/65 mt-1 leading-relaxed">{line}</p>
+                  </div>
+                  {test}
                 </div>
-                <p className="text-[13px] text-white/65 mt-1 leading-relaxed max-w-lg">
-                  On your graphics card (NVIDIA, AMD or Intel) or on the processor.
-                  {hardwareStatus.onBattery && ' Currently on battery, so dictation runs on CPU to save power regardless of the mode below.'}
-                </p>
-              </div>
-
-            </div>
-
-            <ModeMatrix
-              hardwareMode={effectiveMode}
-              onPick={setPendingModeSwitch}
-              gpuOff={hardwareStatus.onBattery ? 'On battery Ivy uses the CPU' : undefined}
+              )}
             />
-
-            {/* Live GPU Telemetry pill */}
-            <div className="mt-3 flex items-center justify-between px-3.5 py-2 rounded-xl bg-white/[0.045] text-[12px]">
-              <div className="flex items-center gap-2 text-white/60 truncate">
-                <span className="truncate">{hardwareStatus.gpuName || 'System Graphics Adapter'}</span>
-              </div>
-              <div className="flex items-center gap-3 shrink-0">
-                <span className="text-white/55">Other apps' load:</span>
-                <span className="text-white/80 tabular-nums">
-                  {hardwareStatus.gpuUsagePercent}%
-                </span>
-                <div className="w-16 h-1.5 bg-white/10 rounded-full overflow-hidden">
-                  <div
-                    className={`h-full transition-all duration-300 ${
-                      hardwareStatus.gpuUsagePercent >= 90
-                        ? 'bg-amber-400'
-                        : hardwareStatus.gpuUsagePercent >= 60
-                        ? 'bg-orange-400'
-                        : 'bg-emerald-400'
-                    }`}
-                    style={{ width: `${Math.min(100, hardwareStatus.gpuUsagePercent)}%` }}
-                  />
-                </div>
-              </div>
-            </div>
           </div>
-
-          {/* Smart VRAM Eviction */}
-          <Row
-            title="Smart GPU sharing (games, videos & 3D)"
-            description={`When other programs keep the GPU at ${settings.vramEvictionThreshold}% or more, Ivy quietly unloads its model in the background (no pop-up) and uses CPU on your next ${settings.hotkey}. It goes back to the GPU once the load has stayed low for a minute.`}
-          >
-            <HoneySwitch id="smart-vram-eviction-toggle" label="Smart GPU sharing" on={settings.smartVramEviction} onChange={(smartVramEviction) => onUpdateSettings({ smartVramEviction })} />
-          </Row>
-
-          {/* VRAM eviction threshold — was persisted, validated (50-100) and
-              read by the backend's GPU monitor already, with no way to
-              actually change it from its 90% default anywhere in this UI. */}
-          {settings.smartVramEviction && (
-            <SliderRow
-              title="GPU usage limit"
-              value={settings.vramEvictionThreshold}
-              unit="%"
-              min={10}
-              max={100}
-              minLabel="10% (evict early)"
-              maxLabel="100% (evict only when maxed out)"
-              onChange={(v) => onUpdateSettings({ vramEvictionThreshold: v })}
-            />
-          )}
 
           {/* Launch at Startup */}
           <Row
@@ -511,53 +341,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       </div>
 
-      {/* Hardware Switch & Complete Restart Confirmation Popup */}
-      {pendingModeSwitch && (
-        // No backdrop-blur: on the see-through glass window WebView2 blurred the transparent pixels into white streaks (2026-11-02).
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 animate-in fade-in duration-200">
-          <div
-            className="w-full max-w-md p-6 rounded-2xl shadow-[0_30px_70px_-15px_rgba(0,0,0,0.95)]"
-            style={{
-              backgroundColor: '#1d1916',
-            }}
-          >
-            <div className="flex items-center gap-3.5 mb-2">
-              <div>
-                <h3 className="text-[16px] font-semibold text-white/95 tracking-tight">
-                  {pendingModeSwitch === 'gpu' ? 'Run Ivy on the graphics card?' : 'Run Ivy on the processor?'}
-                </h3>
-              </div>
-            </div>
-
-            <div className="mt-3">
-              <ul className="mt-1.5 flex flex-col gap-1">
-                {modeCombo(pendingModeSwitch).points.map((point) => (
-                  <li key={point} className="text-[14px] text-white/75 leading-snug">
-                    {point}
-                  </li>
-                ))}
-              </ul>
-            </div>
-
-            <p className="mt-4 text-[13px] text-white/65 leading-relaxed">
-              No restart needed. Your next dictation already uses it.
-            </p>
-
-            <div className="flex items-center justify-end gap-3 mt-6 pt-1">
-              <button
-                disabled={isRestarting}
-                onClick={() => setPendingModeSwitch(null)}
-                className="h-10 px-5 rounded-full text-[13px] font-medium text-white/75 hover:text-white hover:bg-white/[0.08] transition-colors disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <HoneyButton disabled={isRestarting} onClick={() => void handleConfirmModeSwitch()}>
-                {isRestarting ? 'Switching…' : `Switch to ${pendingModeSwitch.toUpperCase()}`}
-              </HoneyButton>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

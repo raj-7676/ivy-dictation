@@ -51,9 +51,12 @@ fn read_keyboard() -> Keys {
             fn GetAsyncKeyState(vk: i32) -> i16;
         }
         let held = |vk: i32| unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
+        let (ctrl, shift) = (held(0x11), held(0x10));
+        // The rest of the keyboard only matters, and is only looked at, while one of the two is down. A program that reads every
+        // key all the time looks like a key logger, and Defender has taken one for that (2026-11-18).
         // 0x10/0x11 and their left/right forms are Shift/Ctrl themselves; 0xFF means "no key".
-        let other = (0x01..=0xFE).filter(|vk| !matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)).any(held);
-        Keys { ctrl: held(0x11), shift: held(0x10), other }
+        let other = (ctrl || shift) && (0x01..=0xFE).filter(|vk| !matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)).any(held);
+        Keys { ctrl, shift, other }
     }
 }
 

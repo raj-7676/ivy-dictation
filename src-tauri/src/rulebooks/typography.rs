@@ -31,7 +31,7 @@ pub fn apply(text: &str) -> String {
             let lower = core.to_lowercase();
             // Y1
             if let Some(&(_, fixed)) = APOSTROPHES.iter().find(|(k, _)| *k == lower) {
-                let fixed = if core.chars().next().map_or(false, |c| c.is_uppercase()) { super::cap_first(fixed) } else { fixed.to_string() };
+                let fixed = if core.chars().next().is_some_and(|c| c.is_uppercase()) { super::cap_first(fixed) } else { fixed.to_string() };
                 out.push(format!("{l}{fixed}{r}"));
                 i += 1;
                 continue;
@@ -99,7 +99,7 @@ fn spacing(text: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     for (i, &c) in chars.iter().enumerate() {
-        let before_extension = chars.get(i + 2).map_or(false, |n| n.is_alphanumeric());
+        let before_extension = chars.get(i + 2).is_some_and(|n| n.is_alphanumeric());
         if c == ' ' && chars.get(i + 1) == Some(&'.') && !before_extension {
             continue;
         }

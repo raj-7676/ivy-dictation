@@ -1,0 +1,25 @@
+/* The website's own letters and icons, so that nobody else sees who visits it: Plus Jakarta Sans, Syne, JetBrains Mono (SIL Open Font License 1.1)
+   and Phosphor Icons 2.1.1 (MIT), only the icons that are used. Licences: licenses.txt. */
+@font-face { font-family: 'Plus Jakarta Sans'; font-weight: 200 800; font-display: swap; src: url(jakarta.woff2) format('woff2'); }
+@font-face { font-family: 'Syne'; font-weight: 400 800; font-display: swap; src: url(syne.woff2) format('woff2'); }
+@font-face { font-family: 'JetBrains Mono'; font-weight: 500; font-display: swap; src: url(mono.woff2) format('woff2'); }
+@font-face { font-family: 'Phosphor'; font-display: block; src: url(icons.woff2) format('woff2'); }
+.ph { /* use !important to prevent issues with browser extensions that change fonts */ font-family: "Phosphor" !important; speak: never; font-style: normal; font-weight: normal; font-variant: normal; text-transform: none; line-height: 1; /* Enable Ligatures ================ */ letter-spacing: 0; -webkit-font-feature-settings: "liga"; -moz-font-feature-settings: "liga=1"; -moz-font-feature-settings: "liga"; -ms-font-feature-settings: "liga" 1; font-feature-settings: "liga"; -webkit-font-variant-ligatures: discretionary-ligatures; font-variant-ligatures: discretionary-ligatures; /* Better Font Rendering =========== */ -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+.ph.ph-arrow-right::before { content: "\e06c"; }
+.ph.ph-arrows-clockwise::before { content: "\e094"; }
+.ph.ph-book-open-text::before { content: "\e8f2"; }
+.ph.ph-clipboard-text::before { content: "\e198"; }
+.ph.ph-clock-counter-clockwise::before { content: "\e1a0"; }
+.ph.ph-code::before { content: "\e1bc"; }
+.ph.ph-copy::before { content: "\e1ca"; }
+.ph.ph-download-simple::before { content: "\e20c"; }
+.ph.ph-game-controller::before { content: "\e26e"; }
+.ph.ph-keyboard::before { content: "\e2d8"; }
+.ph.ph-sliders-horizontal::before { content: "\e434"; }
+.ph.ph-wifi-slash::before { content: "\e4f2"; }
+@font-face { font-family: 'Phosphor-Fill'; font-display: block; src: url(icons-fill.woff2) format('woff2'); }
+.ph-fill { /* use !important to prevent issues with browser extensions that change fonts */ font-family: "Phosphor-Fill" !important; speak: never; font-style: normal; font-weight: normal; font-variant: normal; text-transform: none; line-height: 1; /* Enable Ligatures ================ */ letter-spacing: 0; -webkit-font-feature-settings: "liga"; -moz-font-feature-settings: "liga=1"; -moz-font-feature-settings: "liga"; -ms-font-feature-settings: "liga" 1; font-feature-settings: "liga"; -webkit-font-variant-ligatures: discretionary-ligatures; font-variant-ligatures: discretionary-ligatures; /* Better Font Rendering =========== */ -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
+.ph-fill.ph-android-logo::before { content: "\e008"; }
+.ph-fill.ph-microphone::before { content: "\e326"; }
+.ph-fill.ph-play::before { content: "\e3d0"; }
+.ph-fill.ph-windows-logo::before { content: "\e692"; }

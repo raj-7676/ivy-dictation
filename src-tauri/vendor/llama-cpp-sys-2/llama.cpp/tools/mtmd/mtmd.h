@@ -124,6 +124,17 @@ MTMD_API const char * mtmd_default_marker(void);
 MTMD_API void   mtmd_ivy_pin_mel_max(bool pinned, double value);
 MTMD_API double mtmd_ivy_last_mel_max(void);
 
+// IVY PATCH: the helper model (ivy-helper.cpp), one per llama_context. After every llama_decode of the main model that
+// should count, `read` hands over its first n tokens, which stand at pos..pos+n; going back to an earlier position
+// forgets what came after it. `guess` then writes up to n_max tokens that may follow `last` at `pos`, with how sure it
+// is of each (0-1), and returns how many (0 = none: something was not read, or no room).
+typedef struct mtmd_ivy_helper mtmd_ivy_helper;
+MTMD_API mtmd_ivy_helper * mtmd_ivy_helper_init(struct llama_context * main_ctx, const char * path, int32_t n_threads);
+MTMD_API void    mtmd_ivy_helper_free(mtmd_ivy_helper * h);
+MTMD_API void    mtmd_ivy_helper_forget(mtmd_ivy_helper * h);
+MTMD_API bool    mtmd_ivy_helper_read(mtmd_ivy_helper * h, int32_t pos, int32_t n);
+MTMD_API int32_t mtmd_ivy_helper_guess(mtmd_ivy_helper * h, int32_t last, int32_t pos, int32_t n_max, int32_t * out, float * sure);
+
 MTMD_API struct mtmd_context_params mtmd_context_params_default(void);
 
 // initialize the mtmd context

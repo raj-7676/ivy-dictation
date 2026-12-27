@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::core::Interface;
@@ -14,6 +14,9 @@ use windows::Win32::System::Power::GetSystemPowerStatus;
 /// battery report this), which must not be treated as "on battery" or a
 /// desktop with no battery would wrongly get forced to CPU forever.
 pub fn is_on_battery() -> bool {
+    if let Some(pc) = crate::pretend::pc() {
+        return pc.battery;
+    }
     unsafe {
         let mut status = Default::default();
         if GetSystemPowerStatus(&mut status).is_ok() {
@@ -23,20 +26,7 @@ pub fn is_on_battery() -> bool {
     false
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GpuTelemetry {
-    pub adapter_name: String,
-    pub total_vram_mb: u64,
-    pub used_vram_mb: u64,
-    /// GPU load from other programs, % (see `GpuLoad`); what the eviction threshold compares against.
-    pub usage_percent: u32,
-    pub is_evicted: bool,
-}
-
 static IS_EVICTED: AtomicBool = AtomicBool::new(false);
-/// Latest GPU load from other programs, written by the monitor thread every 3 s.
-static OTHERS_LOAD: AtomicU32 = AtomicU32::new(0);
 
 pub fn is_vram_evicted() -> bool {
     IS_EVICTED.load(Ordering::Relaxed)
@@ -65,7 +55,7 @@ fn best_adapter() -> Option<(String, u64, u64, String)> {
                 }
             }
             let luid = format!("luid_0x{:08x}_0x{:08x}", desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart);
-            if best.as_ref().map_or(true, |b| total_mb > b.1) {
+            if best.as_ref().is_none_or(|b| total_mb > b.1) {
                 best = Some((name, total_mb, used_mb, luid));
             }
         }
@@ -75,6 +65,9 @@ fn best_adapter() -> Option<(String, u64, u64, String)> {
 
 /// Graphics memory still free for Ivy on the dedicated GPU, as Windows budgets it. 0: no such GPU.
 pub fn free_vram_mb() -> u64 {
+    if crate::pretend::pc().is_some() {
+        return card_memory().map_or(0, |(used, total)| total.saturating_sub(used));
+    }
     unsafe {
         let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return 0 };
         (0..)
@@ -92,60 +85,42 @@ pub fn free_vram_mb() -> u64 {
     }
 }
 
-/// For Settings: the GPU, Ivy's VRAM use, and the current load from other programs.
-pub fn query_gpu_telemetry() -> GpuTelemetry {
-    if let Some((name, total_mb, used_mb, _)) = best_adapter() {
-        return GpuTelemetry {
-            adapter_name: name,
-            total_vram_mb: total_mb,
-            used_vram_mb: used_mb,
-            usage_percent: OTHERS_LOAD.load(Ordering::Relaxed),
-            is_evicted: is_vram_evicted(),
-        };
-    }
-    GpuTelemetry {
-        adapter_name: default_adapter_name(),
-        total_vram_mb: 0,
-        used_vram_mb: 0,
-        usage_percent: OTHERS_LOAD.load(Ordering::Relaxed),
-        is_evicted: is_vram_evicted(),
-    }
-}
-
-/// What Settings shows when no adapter could be read.
-fn default_adapter_name() -> String {
-    "Default Graphics Adapter".to_string()
+/// Ivy's own graphics memory, for the benchmarks.
+#[cfg(test)]
+pub fn own_vram_mb() -> u64 {
+    best_adapter().map_or(0, |a| a.2)
 }
 
 /// GPU load the way Task Manager shows it, from Windows' "GPU Engine" counter (NVIDIA, AMD and Intel all
 /// report it): per engine, the utilisation of every process except Ivy itself is summed, and the busiest
 /// engine wins. Ivy's own transcription runs the GPU near 100% for a moment and must not evict itself.
-struct GpuLoad {
+struct GpuLoad(Counter);
+
+/// One of Windows' performance counters, for all its instances.
+struct Counter {
     query: isize,
     counter: isize,
 }
 
-impl GpuLoad {
-    fn open() -> Option<Self> {
-        use windows::core::w;
+impl Counter {
+    fn open(path: windows::core::PCWSTR) -> Option<Self> {
         use windows::Win32::System::Performance::{PdhAddEnglishCounterW, PdhCollectQueryData, PdhOpenQueryW};
         unsafe {
             let mut query = 0isize;
             if PdhOpenQueryW(windows::core::PCWSTR::null(), 0, &mut query) != 0 {
                 return None;
             }
-            let mut load = GpuLoad { query, counter: 0 };
-            if PdhAddEnglishCounterW(query, w!("\\GPU Engine(*)\\Utilization Percentage"), 0, &mut load.counter) != 0 {
-                return None; // dropping `load` closes the query
+            let mut c = Counter { query, counter: 0 };
+            if PdhAddEnglishCounterW(query, path, 0, &mut c.counter) != 0 {
+                return None; // dropping `c` closes the query
             }
             let _ = PdhCollectQueryData(query); // a rate counter needs a first sample to diff against
-            Some(load)
+            Some(c)
         }
     }
 
-    /// Load (%) on adapter `luid` from every process except `own_pid`; None if the read fails.
-    fn others_percent(&self, luid: &str, own_pid: u32) -> Option<f64> {
-        use std::collections::HashMap;
+    /// Every instance, in lower case, with its value now; None if the read fails.
+    fn read(&self) -> Option<Vec<(String, f64)>> {
         use windows::Win32::System::Performance::{
             PdhCollectQueryData, PdhGetFormattedCounterArrayW, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA,
         };
@@ -163,23 +138,91 @@ impl GpuLoad {
                 return None;
             }
             items.set_len(count as usize);
-            let own = format!("pid_{own_pid}_");
-            let mut engines: HashMap<String, f64> = HashMap::new();
-            for item in &items {
-                // e.g. "pid_1234_luid_0x00000000_0x00012b5c_phys_0_eng_0_engtype_3D"
-                let name = item.szName.to_string().unwrap_or_default().to_lowercase();
-                if item.FmtValue.CStatus > 1 || name.starts_with(&own) || !name.contains(luid) {
-                    continue;
-                }
-                let engine = name.split_once("_phys_").map_or(name.as_str(), |(_, e)| e).to_string();
-                *engines.entry(engine).or_default() += item.FmtValue.Anonymous.doubleValue;
-            }
-            Some(engines.values().fold(0.0_f64, |m, &v| m.max(v)).min(100.0))
+            let good = items.iter().filter(|i| i.FmtValue.CStatus <= 1);
+            Some(good.map(|i| (i.szName.to_string().unwrap_or_default().to_lowercase(), i.FmtValue.Anonymous.doubleValue)).collect())
         }
     }
 }
 
-impl Drop for GpuLoad {
+impl GpuLoad {
+    fn open() -> Option<Self> {
+        Counter::open(windows::core::w!("\\GPU Engine(*)\\Utilization Percentage")).map(GpuLoad)
+    }
+
+    /// Load (%) on adapter `luid` from every process except `own_pid`; None if the read fails.
+    fn others_percent(&self, luid: &str, own_pid: u32) -> Option<f64> {
+        let own = format!("pid_{own_pid}_");
+        let mut engines: std::collections::HashMap<String, f64> = Default::default();
+        // e.g. "pid_1234_luid_0x00000000_0x00012b5c_phys_0_eng_0_engtype_3d"
+        for (name, load) in self.0.read()?.iter().filter(|(n, _)| !n.starts_with(&own) && n.contains(luid)) {
+            let engine = name.split_once("_phys_").map_or(name.as_str(), |(_, e)| e).to_string();
+            *engines.entry(engine).or_default() += load;
+        }
+        Some(engines.values().fold(0.0_f64, |m, &v| m.max(v)).min(100.0))
+    }
+}
+
+/// The graphics card's memory in MB and its number in Windows. `None`: no card with memory of its own.
+fn card() -> Option<&'static (u64, String)> {
+    static CARD: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
+    CARD.get_or_init(|| best_adapter().filter(|a| a.1 > 1024).map(|a| (a.1, a.3))).as_ref()
+}
+
+/// All the memory the graphics card has. 0: no card with memory of its own.
+pub fn card_total_mb() -> u64 {
+    crate::pretend::pc().map_or_else(|| card().map_or(0, |c| c.0), |pc| (pc.card * 1024.0) as u64)
+}
+
+/// Memory of the graphics card in MB, as Task Manager shows it: (used by all programs together, all there is). `None`: no card
+/// with memory of its own, or Windows doesn't say. Every brand's driver reports it.
+fn card_memory() -> Option<(u64, u64)> {
+    static USED: std::sync::Mutex<Option<Counter>> = std::sync::Mutex::new(None);
+    if let Some(pc) = crate::pretend::pc() {
+        let own = best_adapter().map_or(0, |a| a.2);
+        return (pc.card > 0.0).then_some(((pc.card_others * 1024.0) as u64 + own, (pc.card * 1024.0) as u64));
+    }
+    let (total, luid) = card()?;
+    let mut counter = USED.lock().unwrap_or_else(|e| e.into_inner());
+    if counter.is_none() {
+        *counter = Counter::open(windows::core::w!("\\GPU Adapter Memory(*)\\Dedicated Usage"));
+    }
+    let used: f64 = counter.as_ref()?.read()?.iter().filter(|(n, _)| n.starts_with(luid.as_str())).map(|(_, bytes)| bytes).sum();
+    Some((used as u64 >> 20, *total))
+}
+
+/// More than this, in percent, and the card is full.
+pub const FULL: u64 = 94;
+
+/// The card's memory in GB: what other programs use, and all there is.
+pub fn card_use_gb() -> Option<(f64, f64)> {
+    let (used, total) = card_memory()?;
+    let own = best_adapter().map_or(0, |a| a.2);
+    Some((used.saturating_sub(own) as f64 / 1024.0, total as f64 / 1024.0))
+}
+
+/// Whether the card would be more than `percent` full with `more_mb` more on it.
+pub fn card_full_with(more_mb: u64, percent: u64) -> bool {
+    card_memory().is_some_and(|(used, total)| over(used + more_mb, total, percent))
+}
+
+fn over(mb: u64, total: u64, percent: u64) -> bool {
+    mb * 100 > total * percent
+}
+
+/// Other programs need the card's memory: Ivy leaves the card when it is almost full, before Windows starts moving memory out
+/// of it, which makes every program on the card several times slower. It comes back once there is room again. `away`: Ivy has left.
+/// `both`: all of Ivy is there.
+fn no_room((used, total): (u64, u64), away: bool, both: bool) -> bool {
+    over(if away { used + crate::lite::SPEECH_MB } else { used }, total, if both { crate::rewrite::BOTH_FULL } else { FULL })
+}
+
+/// Whether the speech model fits on the card beside everything that is on it now, by the same rule. On a card with 4 GB that
+/// also draws a desktop it doesn't, and Ivy would leave it again and again.
+pub fn speech_fits() -> bool {
+    !card_full_with(crate::lite::SPEECH_MB, FULL)
+}
+
+impl Drop for Counter {
     fn drop(&mut self) {
         unsafe {
             let _ = windows::Win32::System::Performance::PdhCloseQuery(self.query);
@@ -187,56 +230,25 @@ impl Drop for GpuLoad {
     }
 }
 
-/// Programs that may be full screen while the user still wants to dictate (Yash, 2026-10-06: "if I full
-/// screen Brave, Ivy should not close"): browsers, terminals, editors, and the desktop/Explorer.
-const KEEP_AWAKE_IN_FULL_SCREEN: &[&str] = &[
-    "brave.exe", "chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "vivaldi.exe", "arc.exe", "zen.exe",
-    "windowsterminal.exe", "cmd.exe", "powershell.exe", "pwsh.exe", "conhost.exe", "wezterm-gui.exe",
-    "alacritty.exe", "code.exe", "cursor.exe", "notepad.exe", "notepad++.exe", "winword.exe", "explorer.exe",
-];
-
-/// True when Windows itself reports a full-screen app in front (the signal it uses to hold back
-/// notifications: a game, a full-screen video player, a slideshow) and that app isn't on the keep-awake list.
-fn fullscreen_app_in_front() -> bool {
-    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-    let full = unsafe { SHQueryUserNotificationState() }
-        .map_or(false, |s| s == QUNS_BUSY || s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE);
-    // Ivy's own intro film plays full screen on first start; that's not a game to sleep for.
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
-    full && pid != std::process::id() && !KEEP_AWAKE_IN_FULL_SCREEN.contains(&crate::foreground_exe_name().to_lowercase().as_str())
-}
-
 /// What the monitor tells Ivy.
 pub enum Event {
-    /// A full-screen app came to the front: unload the model, stop listening for the hotkey, stay silent.
-    Sleep,
-    /// The full-screen app is gone: listen for the hotkey again and load the model back.
-    Wake,
     /// Other programs pushed the GPU past the threshold: unload and dictate on CPU (load %, threshold %).
     GpuBusy(u32, u32),
     /// The GPU has been quiet for a minute after `GpuBusy`: load the model back onto it.
     GpuFree,
+    /// The charger was plugged in (false) or pulled out (true): the model moves now, not at the next dictation.
+    /// Until then it kept gigabytes on the graphics card, on battery (2026-12-25).
+    Power(bool),
 }
 
-static SLEEPING: AtomicBool = AtomicBool::new(false);
-
-pub fn is_sleeping() -> bool {
-    SLEEPING.load(Ordering::Relaxed)
-}
-
-/// Smart GPU sharing (Yash, 2026-10-06), checked every 3 s while the Settings switch is on:
-/// - Rule 1: a full-screen app (game, video player) in front for 6 s -> `Event::Sleep`; when it leaves the
-///   front -> `Event::Wake`. Full screen wins over rule 2.
-/// - Rule 2, GPU mode only: OTHER programs keeping the GPU at or above the user's threshold (Settings,
-///   50-100%) for 6 s -> `Event::GpuBusy`, and dictation stays on CPU until their load is 15 points below
-///   the threshold for 15 s. One rule for every card: a strong GPU's owner can set 50%, a weak one's 100%.
-/// `settings` returns (enabled, threshold %, GPU mode) live, so Settings changes apply without a restart.
+/// Makes room for games and video work (Yash, 2026-10-06), checked every second. Where Ivy `uses_card`, or wants to test it: OTHER programs keeping
+/// it at 80% or more for 2 s, or its memory almost full -> `Event::GpuBusy`, and Ivy stays on the processor until their load is
+/// below 65% for a minute. A program that only fills the screen changes nothing: one that needs the card shows in its load, and
+/// people dictate into full-screen windows too (Yash, 2026-11-01 and 2026-12-27).
 /// `on_event` returns false when it couldn't act (a dictation was running); the monitor then tries again.
-pub fn start_gpu_monitor<S, F>(settings: S, on_event: F)
+pub fn start_gpu_monitor<S, F>(uses_card: S, on_event: F)
 where
-    S: Fn() -> (bool, u32, bool) + Send + 'static,
+    S: Fn() -> bool + Send + 'static,
     F: Fn(Event) -> bool + Send + Sync + 'static,
 {
     std::thread::Builder::new()
@@ -245,52 +257,60 @@ where
             {
                 let load = GpuLoad::open();
                 if load.is_none() {
-                    log::warn!("Ivy: GPU load counter unavailable; only the full-screen rule is on");
+                    log::warn!("Ivy: GPU load counter unavailable; Ivy can't see when other programs need the card");
                 }
                 let luid = best_adapter().map(|a| a.3).unwrap_or_default();
                 let own_pid = std::process::id();
-                let (mut high_samples, mut low_since): (u32, Option<Instant>) = (0, None);
-                let mut fullscreen_samples = 0u32;
+                let (mut high_samples, mut low_since, mut tight): (u32, Option<Instant>, u32) = (0, None, 0);
+                let (mut on_battery, mut power_samples) = (is_on_battery(), 0u32);
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
-                    let pct = load.as_ref().and_then(|l| l.others_percent(&luid, own_pid));
-                    if let Some(p) = pct {
-                        OTHERS_LOAD.store(p.round() as u32, Ordering::Relaxed);
+                    // Two reads in a row, so a loose plug doesn't load the model again and again.
+                    power_samples = if is_on_battery() != on_battery { power_samples + 1 } else { 0 };
+                    if power_samples >= 2 && on_event(Event::Power(!on_battery)) {
+                        on_battery = !on_battery;
+                        power_samples = 0;
                     }
-                    let (enabled, threshold, gpu_mode) = settings();
-                    // Full-screen sleep is off (Yash, 2026-11-01): only the GPU-limit slider decides, and a sleeping Ivy never evicted.
-                    let full = false;
-                    fullscreen_samples = if full { fullscreen_samples + 1 } else { 0 };
-                    if !is_sleeping() && fullscreen_samples >= 2 && on_event(Event::Sleep) {
-                        log::info!("Ivy: a full-screen app is in front. Sleeping (model unloaded, hotkey off).");
-                        SLEEPING.store(true, Ordering::Relaxed);
-                    } else if is_sleeping() && !full && on_event(Event::Wake) {
-                        log::info!("Ivy: full screen ended. Awake again.");
-                        SLEEPING.store(false, Ordering::Relaxed);
-                    }
-                    if !enabled || !gpu_mode {
+                    if !uses_card() {
                         IS_EVICTED.store(false, Ordering::Relaxed);
                         continue;
                     }
-                    let (Some(pct), false) = (pct, is_sleeping()) else { continue };
-                    let threshold = threshold as f64;
+                    let measured = || load.as_ref().and_then(|l| l.others_percent(&luid, own_pid));
+                    let Some(pct) = crate::pretend::pc().map(|pc| pc.load).or_else(measured) else { continue };
+                    let threshold = 80.0;
+                    // The speed test has a model for Grammar and Formal of its own.
+                    let tones = crate::rewrite::is_on_card() || crate::pc_test::doing() == Some((crate::pc_test::Place::Card, crate::pc_test::Job::Tones));
+                    let both = tones && crate::lite::loaded().is_some_and(|e| !e.is_cpu_mode);
+                    let no_room = card_memory().is_some_and(|m| no_room(m, is_vram_evicted(), both));
+                    // The model for Grammar and Formal leaves first. Speech stays, and the two take turns from then on.
+                    tight = if both && no_room { tight + 1 } else { 0 };
+                    if both && no_room && pct < threshold {
+                        if tight >= 2 {
+                            log::info!("Ivy: the card is nearly full, so the model for Grammar and Formal leaves it");
+                            crate::rewrite::unload();
+                        }
+                        continue;
+                    }
                     if !is_vram_evicted() {
-                        high_samples = if pct >= threshold { high_samples + 1 } else { 0 };
+                        high_samples = if pct >= threshold || no_room { high_samples + 1 } else { 0 };
                         if high_samples >= 2 && // 2 s at or above the limit
                              on_event(Event::GpuBusy(pct.round() as u32, threshold as u32)) {
-                            log::warn!("Ivy: other programs are using the GPU at {pct:.0}% (>= {threshold:.0}%). Dictating on CPU.");
+                            log::warn!("Ivy: other programs are using the GPU at {pct:.0}% (limit {threshold:.0}%), card memory full: {no_room}. Dictating on CPU.");
                             IS_EVICTED.store(true, Ordering::Relaxed);
                             high_samples = 0;
                             low_since = None;
                         }
-                    } else if pct <= (threshold - 15.0).max(1.0) { // 1% floor: at a 10% limit "15 below" is negative and never came true
+                    } else if !no_room && pct <= threshold - 15.0 {
                         let since = *low_since.get_or_insert_with(Instant::now);
                         // 60 s (Yash, 2026-11-02): a paused game or loading screen drops the load for seconds, not for good.
                         if since.elapsed() >= Duration::from_secs(60) {
                             log::info!("Ivy: GPU load from other programs is down to {pct:.0}%. Using the GPU again.");
                             IS_EVICTED.store(false, Ordering::Relaxed);
-                            low_since = None;
-                            on_event(Event::GpuFree); // during a dictation it's skipped; that one reloads itself
+                            if on_event(Event::GpuFree) {
+                                low_since = None;
+                            } else {
+                                IS_EVICTED.store(true, Ordering::Relaxed); // a dictation is running: again in a second
+                            }
                         }
                     } else {
                         low_since = None;
@@ -299,4 +319,25 @@ where
             }
         })
         .expect("failed to spawn ivy-gpu-monitor thread");
+}
+
+#[cfg(test)]
+mod room_tests {
+    use super::*;
+
+    #[test]
+    fn leaves_a_full_card_and_comes_back_when_there_is_room() {
+        // 8 GB: a normal desktop with Ivy stays; a game that fills the card makes Ivy leave until it is closed.
+        assert!(!no_room((5900, 8188), false, false));
+        assert!(no_room((7800, 8188), false, false));
+        assert!(no_room((5200, 8188), true, false));
+        assert!(!no_room((900, 8188), true, false));
+        // All of Ivy on 8 GB may fill it nearly to the end, but not more.
+        assert!(!no_room((7500, 7956), false, true));
+        assert!(no_room((7500, 7956), false, false) && no_room((7800, 7956), false, true));
+        // 4 GB: Ivy fits if the card has next to nothing else to do, as in most laptops. Beside a desktop it doesn't, and stays away.
+        assert!(!no_room((3800, 4096), false, false));
+        assert!(!no_room((350, 4096), true, false));
+        assert!(no_room((700, 4096), true, false));
+    }
 }

@@ -80,7 +80,7 @@ fn links(toks: Vec<String>) -> Vec<String> {
         // "<name> dot <tld>": glue onto the previous word
         if lower[i] == "dot" && is_bare_word(&toks[i]) && i + 1 < toks.len() && !out.is_empty() {
             let (_, next_core, next_trail) = split3(&toks[i + 1]);
-            let prev_ok = out.last().map_or(false, |p| is_bare_word(p) || p.ends_with('.') && !p.ends_with("..") || p.ends_with("://"));
+            let prev_ok = out.last().is_some_and(|p| is_bare_word(p) || p.ends_with('.') && !p.ends_with("..") || p.ends_with("://"));
             if prev_ok && TLDS.contains(&next_core.to_lowercase().as_str()) && !NOT_A_FILENAME.contains(&core_lower(out.last().unwrap()).as_str()) {
                 let last = out.last_mut().unwrap();
                 last.push('.');
@@ -91,14 +91,14 @@ fn links(toks: Vec<String>) -> Vec<String> {
                 while i + 1 < toks.len() && lower[i] == "slash" && is_bare_word(&toks[i]) && !split3(&toks[i + 1]).1.is_empty() {
                     let (_, c, t) = split3(&toks[i + 1]);
                     let last = out.last_mut().unwrap();
-                    let trimmed = last.trim_end_matches(|ch: char| matches!(ch, ',' | '.' | '?' | '!')).to_string();
+                    let trimmed = last.trim_end_matches([',', '.', '?', '!']).to_string();
                     *last = format!("{trimmed}/{}{t}", c.to_lowercase());
                     i += 2;
                 }
                 continue;
             }
         }
-        if out.last().map_or(false, |p| p.ends_with("://") || p.ends_with("www.")) {
+        if out.last().is_some_and(|p| p.ends_with("://") || p.ends_with("www.")) {
             let last = out.last_mut().unwrap();
             last.push_str(&toks[i].to_lowercase());
             i += 1;
@@ -160,7 +160,7 @@ fn extensions(toks: Vec<String>) -> Vec<String> {
         let (l, ext, r) = split3(ext_tok);
         if used > 0 && l.is_empty() && EXTENSIONS.contains(&ext.to_lowercase().as_str()) {
             let piece = format!(".{}{r}", ext.to_lowercase());
-            let glue = out.last().map_or(false, |p| {
+            let glue = out.last().is_some_and(|p| {
                 p.ends_with(|c: char| c.is_alphanumeric()) && !NOT_A_FILENAME.contains(&core_lower(p).as_str())
             });
             match out.last_mut() {

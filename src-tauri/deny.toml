@@ -1,0 +1,41 @@
+# What may be in Ivy's program: checked by `cargo deny check` on every push (.github/workflows/security.yml) and before every
+# release. Only the packages that really end up in the Windows program count (`targets`): Cargo.lock also lists those that
+# Tauri would use on Linux or a Mac.
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+all-features = false
+
+# A known hole in a package stops the release. So does a package that its maker took back. An exception needs a reason here.
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "all"
+ignore = [
+    # Small tables of letters that Tauri (urlpattern) brings along. Nobody looks after them any more, and there is no known
+    # hole in them. They go when Tauri replaces them.
+    { id = "RUSTSEC-2025-0075", reason = "unic-char-range, from Tauri" },
+    { id = "RUSTSEC-2025-0080", reason = "unic-common, from Tauri" },
+    { id = "RUSTSEC-2025-0081", reason = "unic-char-property, from Tauri" },
+    { id = "RUSTSEC-2025-0098", reason = "unic-ucd-version, from Tauri" },
+    { id = "RUSTSEC-2025-0100", reason = "unic-ucd-ident, from Tauri" },
+]
+
+# Licences that let everybody use Ivy as it is, also at work.
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+    "MIT", "Apache-2.0", "BSD-3-Clause", "BSL-1.0", "ISC", "Zlib", "Unicode-3.0",
+    "MPL-2.0", # only asks that changes to its own files are published, and Ivy changes none
+]
+private = { ignore = true }
+
+[bans]
+multiple-versions = "allow" # Tauri's packages bring several versions of `windows` along
+wildcards = "deny"
+allow-wildcard-paths = true
+
+# Only from crates.io, never from somebody's repository.
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

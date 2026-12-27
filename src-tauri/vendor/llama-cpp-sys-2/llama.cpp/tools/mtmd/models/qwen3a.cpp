@@ -28,7 +28,8 @@ ggml_cgraph * clip_graph_qwen3a::build() {
     {
         // conv output [OW, OH, C_out, n_chunks]
         auto conv_block = [&](ggml_tensor * x, ggml_tensor * w, ggml_tensor * b) {
-            x = ggml_conv_2d(ctx0, w, x, 2, 2, 1, 1, 1, 1);
+            // IVY PATCH: 32-bit weights = on the processor (clip.cpp), where the direct way is faster and needs no 0.5 GB of work space.
+            x = w->type == GGML_TYPE_F32 ? ggml_conv_2d_direct(ctx0, w, x, 2, 2, 1, 1, 1, 1) : ggml_conv_2d(ctx0, w, x, 2, 2, 1, 1, 1, 1);
             if (b) {
                 x = ggml_add(ctx0, x, ggml_reshape_4d(ctx0, b, 1, 1, x->ne[2], 1));
             }

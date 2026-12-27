@@ -1,18 +1,24 @@
 [package]
 name = "app"
-version = "0.4.0"
+version = "0.4.1"
 description = "Ivy - offline voice dictation"
 authors = ["Yashvanraj"]
 license-file = "../LICENSE"
 repository = "https://github.com/raj-7676/ivy-dictation"
 edition = "2021"
-rust-version = "1.77.2"
+publish = false
+rust-version = "1.82"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]
 name = "app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[lints.clippy]
+doc_lazy_continuation = "allow" # lists in comments are laid out for the reader
+too_many_arguments = "allow"
+upper_case_acronyms = "allow" # Windows' own names: INPUT, POINT
 
 [build-dependencies]
 tauri-build = { version = "2.6.3", features = [] }
@@ -27,7 +33,8 @@ tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-autostart = "2"
 arboard = "3"
-chrono = "0.4"
+# The clock and calendar of this PC; Tauri brings it along anyway.
+time = { version = "0.3", features = ["formatting", "local-offset", "macros", "parsing"] }
 
 # Microphone capture and resampling (src/audio.rs), and the lite speech model through llama.cpp's
 # mtmd audio support (src/lite.rs).
@@ -42,6 +49,8 @@ hound = "3"
 ureq = { version = "2", default-features = false, features = ["native-tls"] }
 native-tls = "0.2"
 sha2 = "0.10"
+# Checks who signed an update (src/update.rs), as Tauri's own updater does.
+minisign-verify = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
@@ -56,19 +65,27 @@ windows = { version = "0.58", features = [
   "Win32_System_ProcessStatus",
   "Win32_Graphics_Dxgi",
   "Win32_System_Power",
+  "Win32_System_SystemInformation",
   "Win32_System_Performance",
   "Win32_UI_Shell",
   "Win32_Graphics_Dwm",
   "Win32_System_Com",
   "Win32_UI_Accessibility",
 ] }
+# Both as Tauri uses them: deletes what the window's browser part kept of typed words (forget_typed_words).
+webview2-com = "0.38"
+windows-core = "0.61"
 # Same version tauri-plugin-autostart already uses; quotes Ivy's launch-at-startup entry (sync_autostart).
 winreg = "0.10"
 llama-cpp-2 = { version = "0.1.156", features = ["vulkan"] }
 llama-cpp-sys-2 = { version = "0.1.156", features = ["vulkan"] }
 
-# Vendored copy of llama-cpp-sys-2 0.1.156 with one fix: llama.cpp avg-pools Voxtral's audio encoder output
-# (187 tokens per 30 s) but the real model does not (375). See "IVY PATCH" in
-# vendor/llama-cpp-sys-2/llama.cpp/tools/mtmd/clip-model.h. Drop this once upstream fixes it.
+# Vendored copy of llama-cpp-sys-2 0.1.156 with Ivy's own changes, all marked "IVY PATCH" in vendor/llama-cpp-sys-2/llama.cpp:
+# - The helper model that guesses words: tools/mtmd/ivy-helper.cpp, mtmd.h, src/models/qwen3vl.cpp; and exact sums while the
+#   guesses are checked: ggml/src/ggml-vulkan/ggml-vulkan.cpp, ggml/src/ggml-cpu/ops.cpp.
+# - Faster on processors: ggml/src/ggml-cpu/{repack.h,repack.cpp,arch/x86/repack.cpp,arch/x86/ivy-vnni.inc} and the audio
+#   encoder's weights in tools/mtmd/{ivy-fast.h,clip.cpp,models/qwen3a.cpp}.
+# - No avg-pooling of Voxtral's audio encoder output: tools/mtmd/clip-model.h (Ivy no longer uses Voxtral).
+# After changing one of these files, touch build.rs there: cargo doesn't notice changes inside tools/ and ggml/.
 [patch.crates-io]
 llama-cpp-sys-2 = { path = "vendor/llama-cpp-sys-2" }

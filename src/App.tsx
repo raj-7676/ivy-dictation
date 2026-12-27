@@ -9,85 +9,20 @@ import { DictionaryView } from './components/DictionaryView';
 import { SettingsView } from './components/SettingsView';
 import { FirstRunView } from './components/FirstRunView';
 import { PauseControl } from './components/PauseControl';
-import { IvyLaunchIntro } from './components/IvyLaunchIntro';
 import { Keys } from './components/HoneyControls';
 import { IvyLogo } from './components/IvyLogo';
-import { IntroFilm, ModelDownloadBanner, ModelDownloadScreen, needsDownload, useModelStatus } from './components/ModelDownload';
+import { ModelDownloadBanner } from './components/ModelDownload';
 import { INITIAL_DICTATIONS, INITIAL_SETTINGS } from './defaults';
 import { ScreenState, DictationSession, SettingsConfig, UserStats } from './types';
-import { Film, Minus, Square, X } from 'lucide-react';
+import { Minus, Square, X } from 'lucide-react';
 
 export default function App() {
-  // 'wait' = intro not seen yet but the window isn't on screen: a startup (Run-key) launch loads this page
-  // hidden, and playing the intro there made its sound at boot (Yash, 2026-10-07). It plays on first show.
-  const [intro, setIntro] = useState<'wait' | 'play' | 'off'>(() => {
-    try {
-      return sessionStorage.getItem('ivy_intro_seen') === 'true' ? 'off' : 'wait';
-    } catch {
-      return 'wait';
-    }
-  });
-
-  useEffect(() => {
-    if (intro !== 'wait') return;
-    let win: ReturnType<typeof getCurrentWindow>;
-    try {
-      win = getCurrentWindow();
-    } catch {
-      setIntro('play'); // plain browser tab
-      return;
-    }
-    let done = false;
-    let unlisten: (() => void) | undefined;
-    let timer: number | undefined;
-    const start = () => {
-      if (done) return;
-      done = true;
-      unlisten?.();
-      window.clearInterval(timer);
-      setIntro('play');
-    };
-    // Polled too: opening Ivy while it already runs hidden (started with Windows) shows the window with
-    // set_focus but no focus event reaches the page, which left it on this black backdrop for good (a
-    // tester's PC, 2026-10-09).
-    const check = () => win.isVisible().then((v) => v && start()).catch(start);
-    check();
-    timer = window.setInterval(check, 500);
-    // Tray, hotkey and second launch all show the window with set_focus.
-    win
-      .onFocusChanged(({ payload }) => payload && start())
-      .then((u) => (done ? u() : (unlisten = u)))
-      .catch(() => {});
-    return () => {
-      done = true;
-      unlisten?.();
-      window.clearInterval(timer);
-    };
-  }, [intro]);
-
-  const handleIntroComplete = useCallback(() => {
-    setIntro('off');
-    try {
-      sessionStorage.setItem('ivy_intro_seen', 'true');
-    } catch {}
-  }, []);
   const [currentScreen, setCurrentScreen] = useState<ScreenState>(() => {
     const completed = typeof window !== 'undefined' && localStorage.getItem('ivy_onboarding_completed') === 'true';
     return completed ? 'home' : 'first-run';
   });
-  // First start: the speech model downloads first, then the setup wizard opens by itself (Yash, 2026-10-08;
-  // the backend brings the window back, lib.rs model_ready). Only when the backend says the model really is
-  // missing (it checks the files before this page loads), so a model that is already here never shows the
-  // download screen, not even for a moment.
-  const model = useModelStatus();
-  // The intro film on the download screen holds it open after the download, until the film ends or the user
-  // continues, so the wizard never cuts it off mid-sentence.
-  const [introFilmPlaying, setIntroFilmPlaying] = useState(false);
-  // Title-bar "Intro": replays the film for anyone who never saw it (offline installs, people who updated).
-  const [replayFilm, setReplayFilm] = useState(false);
-  const noop = useCallback(() => undefined, []);
-  const closeFilm = useCallback(() => setReplayFilm(false), []);
-  const waitingForModel = currentScreen === 'first-run' && (needsDownload(model) || introFilmPlaying);
+  // Until the backend has said whether the setup was done, nothing shows: never a flash of the setup.
+  const [asked, setAsked] = useState(false);
   const [sessions, setSessions] = useState<DictationSession[]>(INITIAL_DICTATIONS);
   const [userStats, setUserStats] = useState<UserStats | undefined>(undefined);
   const [settings, setSettings] = useState<SettingsConfig>(INITIAL_SETTINGS);
@@ -99,7 +34,12 @@ export default function App() {
       .then(setHotkeyProblem)
       .catch(() => {});
   }, []);
-  useEffect(readHotkeyProblem, [readHotkeyProblem]);
+  useEffect(() => {
+    readHotkeyProblem();
+    // The other app let go of it.
+    const off = listen('ivy://hotkey-problem', readHotkeyProblem);
+    return () => void off.then((f) => f());
+  }, [readHotkeyProblem]);
   const settingsLoaded = useRef(false);
   const settingsRef = useRef<SettingsConfig>(INITIAL_SETTINGS);
   // What the backend last accepted (the revert target if a save fails), and the pending save.
@@ -121,7 +61,8 @@ export default function App() {
           setCurrentScreen((prev) => (prev === 'first-run' ? 'home' : prev));
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => setAsked(true));
     invoke<DictationSession[]>('get_history')
       .then((h) => {
         if (h.length > 0) setSessions(h);
@@ -158,7 +99,8 @@ export default function App() {
       // Real tray menu action ("Settings"), not just a UI nicety — the tray
       // is the only way to reach Ivy at all once the main window is closed.
       listen('ivy://open-settings', () => {
-        setCurrentScreen('settings');
+        // Not a way out of the first setup: that has to be finished (Yash, 2026-12-26).
+        if (settingsRef.current.onboardingCompleted) setCurrentScreen('settings');
       })
         .then((f) => {
           unlistenSettings = f;
@@ -185,15 +127,9 @@ export default function App() {
     }
   }, [blurOn]);
 
-  const minimize = () => {
-    window.dispatchEvent(new Event('ivy:window-hiding'));
-    invoke('minimize_main');
-  };
+  const minimize = () => invoke('minimize_main');
   const toggleMaximize = () => invoke('toggle_maximize_main');
-  const close = () => {
-    window.dispatchEvent(new Event('ivy:window-hiding'));
-    invoke('close_main');
-  };
+  const close = () => invoke('close_main');
 
   const handleDeleteSession = useCallback((id: string) => {
     setSessions((prev) => prev.filter((s) => s.id !== id));
@@ -235,6 +171,9 @@ export default function App() {
     }, 150);
   }, []);
 
+  // The setup has a <main> of its own, inside this.
+  const Page = currentScreen === 'first-run' ? 'div' : 'main';
+
   return (
     <div
       id="ivy-window"
@@ -244,41 +183,15 @@ export default function App() {
       style={{ backgroundColor: `rgba(17, 15, 13, ${settings.glassOpacity / 100})` }}
       className="relative flex flex-col h-screen w-screen overflow-hidden antialiased select-none"
     >
-      {/* Cinematic Launch Intro with smooth zoom-out-and-dock */}
-      {intro === 'play' && (
-        <IvyLaunchIntro onComplete={handleIntroComplete} />
-      )}
-      {/* Same backdrop as the intro, so the app doesn't flash before it starts. */}
-      {intro === 'wait' && <div className="fixed inset-0 z-50 bg-[#110f0d]" />}
-
-      {/* Titlebar Header - on top (z-[100]) so window controls stay reachable, except during the launch intro,
-          which has its own Skip and close buttons (two sets overlapped in the corner; Yash, 2026-10-08), and the
-          replayed film: it sits under the header, whose buttons took the clicks meant for its Close. */}
-      <header
-        data-tauri-drag-region
-        className={`relative z-[100] h-11 flex items-center justify-between px-4 shrink-0 ${intro !== 'off' || replayFilm ? 'invisible' : ''}`}
-      >
-        <button
-          type="button"
-          onClick={() => setIntro('play')}
-          title="Replay intro"
-          className="flex items-center gap-2 cursor-pointer"
-        >
+      {/* Titlebar Header - on top (z-[100]) so window controls stay reachable. */}
+      <header data-tauri-drag-region className="relative z-[100] h-11 flex items-center justify-between px-4 shrink-0">
+        <div className="flex items-center gap-2 pointer-events-none">
           <IvyLogo size={18} glow={false} />
           <span className="text-[13px] font-semibold tracking-tight text-white/90">Ivy</span>
           <span className="text-[12px] font-medium text-white/55">v{__IVY_VERSION__}</span>
-        </button>
+        </div>
 
         <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={() => setReplayFilm(true)}
-            title="Watch Ivy's intro film"
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-medium text-white/70 hover:text-white hover:bg-white/[0.08] transition-colors"
-          >
-            <Film className="w-3 h-3" />
-            Intro
-          </button>
           <PauseControl />
           <div className="hidden md:flex items-center gap-1.5 text-[12px] text-white/65">
             <span>Hold</span>
@@ -315,17 +228,21 @@ export default function App() {
         </div>
       </header>
 
-      {hotkeyProblem && (
+      {hotkeyProblem && currentScreen !== 'first-run' && (
         <div className="relative z-10 mx-4 mt-2 shrink-0 flex items-center justify-between gap-3 px-3.5 py-2 rounded-xl text-xs font-medium text-amber-300 bg-amber-500/10 border border-amber-500/25">
           <span>{hotkeyProblem}</span>
-          {currentScreen !== 'first-run' && (
-            <button
-              onClick={() => setCurrentScreen('settings')}
-              className="shrink-0 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200"
-            >
-              Change shortcut
-            </button>
-          )}
+          <button
+            onClick={() => setCurrentScreen('settings')}
+            className="shrink-0 px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200"
+          >
+            Change shortcut
+          </button>
+        </div>
+      )}
+      {/* In the setup it lies over the logo and takes no room, or the last step would have to be scrolled. */}
+      {hotkeyProblem && currentScreen === 'first-run' && (
+        <div role="alert" className="relative z-20 h-0 flex justify-center">
+          <p className="mt-1 h-9 shrink-0 flex items-center px-4 rounded-full text-[13px] font-medium text-amber-300 bg-[#2a1d0b] border border-amber-500/25">{hotkeyProblem}</p>
         </div>
       )}
 
@@ -353,7 +270,7 @@ export default function App() {
           />
         )}
 
-        <main className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+        <Page className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
           {currentScreen === 'home' && (
             <HomeView
               sessions={sessions}
@@ -382,21 +299,14 @@ export default function App() {
               onReplayOnboarding={() => setCurrentScreen('first-run')}
             />
           )}
-          {replayFilm && <IntroFilm skippable onPlaying={noop} onDone={closeFilm} />}
-          {waitingForModel && <ModelDownloadScreen status={model} launchDone={intro === 'off'} onIntroPlaying={setIntroFilmPlaying} />}
-          {currentScreen === 'first-run' && !waitingForModel && (
+          {currentScreen === 'first-run' && asked && (
             <FirstRunView
               hotkey={settings.hotkey}
               manualPasteHotkey={settings.manualPasteHotkey}
               hardwareMode={settings.hardwareMode}
               onUpdateSettings={handleUpdateSettings}
-              onDismiss={() => {
-                try {
-                  localStorage.setItem('ivy_onboarding_completed', 'true');
-                } catch {}
-                handleUpdateSettings({ onboardingCompleted: true });
-                setCurrentScreen('home');
-              }}
+              // The first setup has to be finished. One that is opened again later can be closed.
+              onDismiss={settings.onboardingCompleted ? () => setCurrentScreen('home') : undefined}
               onComplete={() => {
                 try {
                   localStorage.setItem('ivy_onboarding_completed', 'true');
@@ -406,7 +316,7 @@ export default function App() {
               }}
             />
           )}
-        </main>
+        </Page>
       </div>
     </div>
   );

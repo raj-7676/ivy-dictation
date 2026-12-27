@@ -3,9 +3,9 @@
 //! install); otherwise Ivy downloads them itself on first start, the way apps that fetch their content after
 //! install do, with progress in its own window (src/components/ModelDownload.tsx).
 //!
-//! 32 MB pieces, 8 at a time, so one slow or dropped connection can't stall or kill the rest (a friend's
+//! 16 MB pieces, 24 at a time, so one slow or dropped connection can't stall or kill the rest (a friend's
 //! one-connection install died with curl exit 18 at ~570 KB/s, 2026-10-07). Failed pieces are fetched again,
-//! finished ones survive a restart (`<file>.part` plus the `<file>.pieces` list), and each file must match its
+//! finished ones survive a restart (`<file>.part` plus the `<file>.16.pieces` list), and each file must match its
 //! pinned SHA-256 before it gets its real name and Ivy loads it.
 //!
 //! The Grammar and Formal model (2.7 GB, src/rewrite.rs) comes the same way, but only when the user asks for it.
@@ -34,8 +34,12 @@ pub const FILES: [(&str, u64, &str); 2] = [
 /// One file over GitHub's 2 GB limit, so it lies on Hugging Face, next to the speech model.
 pub const REWRITE_FILES: [(&str, u64, &str); 1] =
     [("ivy-rewrite-Q4_K_M.gguf", 2_741_244_320, "74bcde61004bf35a8d1dd97050d123ee196027e1cc700f1faec79c5c15a6e79e")];
-const PIECE: u64 = 32 << 20;
-const WORKERS: usize = 8;
+/// Small enough that a dropped connection loses little. The list of finished pieces has the size in its name: one of an older
+/// Ivy, which counted in 32 MB, must not be taken for it.
+const PIECE: u64 = 16 << 20;
+/// Connections at the same time. Measured on 2026-12-26 by turns, with both servers (test `download_speed`): 8 got 20 MB/s on
+/// average, 24 got 24, on a line that went up and down between 14 and 27.
+const WORKERS: usize = 24;
 const ROUNDS: u32 = 20;
 
 /// What the window and the capsule show. `state`: checking (only until `check` runs at startup), missing,
@@ -60,6 +64,8 @@ pub struct Model {
     event: &'static str,
     status: Mutex<Status>,
     running: AtomicBool,
+    /// `drop_damaged` has read the files since Ivy started.
+    looked: AtomicBool,
 }
 
 const fn not_checked() -> Mutex<Status> {
@@ -73,6 +79,7 @@ pub static SPEECH: Model = Model {
     event: "ivy://model-download",
     status: not_checked(),
     running: AtomicBool::new(false),
+    looked: AtomicBool::new(false),
 };
 
 pub static REWRITE: Model = Model {
@@ -82,6 +89,7 @@ pub static REWRITE: Model = Model {
     event: "ivy://rewrite-download",
     status: not_checked(),
     running: AtomicBool::new(false),
+    looked: AtomicBool::new(false),
 };
 
 fn simple(state: &'static str, message: impl Into<String>) -> Status {
@@ -103,9 +111,19 @@ impl Model {
         self.status().state == "ready"
     }
 
+    /// It is wanted and not there yet. Not after a failure: nobody knows when the user tries again.
+    pub fn is_coming(&self) -> bool {
+        matches!(self.status().state, "queued" | "downloading" | "retrying" | "verifying")
+    }
+
     fn set(&self, app: &tauri::AppHandle, s: Status) {
         *self.status.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
         let _ = app.emit(self.event, s);
+    }
+
+    /// It is wanted, and waits for the speech model.
+    pub fn queue(&self, app: &tauri::AppHandle) {
+        self.set(app, simple("queued", ""));
     }
 
     /// At startup, before the window loads: "ready" or "missing" from the files on disk, so the window never
@@ -115,7 +133,22 @@ impl Model {
         *self.status.lock().unwrap_or_else(|e| e.into_inner()) = simple(state, "");
     }
 
-    /// After `check`, and from the Retry button: ready if the files are in place, else downloads them on a
+    /// The engine couldn't load it. Damaged files (a failing drive, a power cut) go, so that they can come again: by their size they
+    /// look right forever, to setup too. Returns whether any went. Only once, because reading them takes seconds.
+    pub fn drop_damaged(&self, app: &tauri::AppHandle, dir: &Path) -> bool {
+        if self.looked.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let damaged = |(name, size, sha): &&(&str, u64, &str)| File::open(dir.join(name)).is_ok_and(|f| sha256(&f, *size, |_| ()).as_deref() != Ok(*sha));
+        let gone = self.files.iter().filter(damaged).filter(|(name, ..)| fs::remove_file(dir.join(name)).is_ok()).count();
+        if gone > 0 {
+            log::error!("Ivy: {} is damaged", self.what);
+            self.set(app, simple("missing", ""));
+        }
+        gone > 0
+    }
+
+    /// After `check`, and from the Try again button: ready if the files are in place, else downloads them on a
     /// background thread. `on_ready` runs once the model is usable, with `true` only right after a download.
     pub fn ensure(&'static self, app: &tauri::AppHandle, dir: PathBuf, on_ready: fn(&tauri::AppHandle, bool)) {
         if self.files.iter().all(|(name, size, _)| in_place(&dir, name, *size)) {
@@ -164,7 +197,7 @@ fn download(model: &'static Model, app: &tauri::AppHandle, dir: &Path) -> Result
     let mut have = 0u64;
     for (i, (name, size, _)) in todo.iter().enumerate() {
         let part_path = dir.join(format!("{name}.part"));
-        let list_path = dir.join(format!("{name}.pieces"));
+        let list_path = dir.join(format!("{name}.16.pieces"));
         let done: HashSet<u64> = fs::read_to_string(&list_path)
             .unwrap_or_default()
             .lines()
@@ -177,8 +210,9 @@ fn download(model: &'static Model, app: &tauri::AppHandle, dir: &Path) -> Result
         if fresh {
             // ponytail: no disk-space check up front; set_len below fails straight away when the drive is too
             // small, before anything is downloaded.
-            file.set_len(*size).map_err(|e| {
-                format!("Not enough free disk space for {what} (it needs {:.1} GB). {e}", total as f64 / 1e9)
+            file.set_len(*size).map_err(|e| match e.raw_os_error() {
+                Some(39 | 112) => format!("Not enough free disk space for {what}. It needs {:.1} GB.", total as f64 / 1e9),
+                _ => format!("Couldn't write {}: {e}", part_path.display()),
             })?;
         }
         // Emptied first when starting over: an append-only handle can't be truncated on Windows (Access denied).
@@ -199,15 +233,7 @@ fn download(model: &'static Model, app: &tauri::AppHandle, dir: &Path) -> Result
 
     let parts = Arc::new(parts);
     let done = Arc::new(AtomicU64::new(have));
-    let agent = ureq::AgentBuilder::new()
-        // Windows' own TLS and certificate store, like curl.exe: antivirus "web shields" that check HTTPS
-        // install their own root certificate there, and a built-in list of roots would reject them.
-        .tls_connector(Arc::new(native_tls::TlsConnector::new().map_err(|e| e.to_string())?))
-        .try_proxy_from_env(true)
-        .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(30))
-        .user_agent(concat!("Ivy/", env!("CARGO_PKG_VERSION")))
-        .build();
+    let agent = connections(WORKERS)?;
 
     let progress = Progress::start(model, app.clone(), done.clone(), total);
     let mut last_error = String::new();
@@ -217,7 +243,8 @@ fn download(model: &'static Model, app: &tauri::AppHandle, dir: &Path) -> Result
         }
         if round > 1 {
             let wait = (3 * round).min(30);
-            progress.pause(&format!("Connection dropped. Trying again in {wait} s… ({last_error})"));
+            log::warn!("Ivy: {what}, round {round}: {last_error}");
+            progress.pause(&format!("Connection dropped. Trying again in {wait} seconds."));
             std::thread::sleep(Duration::from_secs(wait as u64));
             progress.resume();
         }
@@ -251,15 +278,13 @@ fn download(model: &'static Model, app: &tauri::AppHandle, dir: &Path) -> Result
     }
     progress.stop();
     if !queue.is_empty() {
-        return Err(format!(
-            "Couldn't download {what} ({last_error}). Check your internet connection, then press Retry: \
-             the finished part is kept."
-        ));
+        log::error!("Ivy: {what}: {last_error}");
+        return Err("The download did not finish. Check your internet connection. The finished part is kept.".to_string());
     }
 
     for (part, (name, size, sha)) in parts.iter().zip(&todo) {
         let part_path = dir.join(format!("{name}.part"));
-        let list_path = dir.join(format!("{name}.pieces"));
+        let list_path = dir.join(format!("{name}.16.pieces"));
         model.set(app, Status { state: "verifying", done: 0, total: *size, speed: 0.0, message: String::new() });
         let hash = sha256(&part.file, *size, |n| {
             if n % (64 << 20) < (1 << 20) || n == *size {
@@ -269,15 +294,31 @@ fn download(model: &'static Model, app: &tauri::AppHandle, dir: &Path) -> Result
         if hash != *sha {
             let _ = fs::remove_file(&part_path);
             let _ = fs::remove_file(&list_path);
-            return Err(format!("{name} arrived damaged (its checksum didn't match), so it was deleted. Press Retry."));
+            return Err(format!("{name} arrived damaged and was deleted. Download it again."));
         }
         let _ = part.file.sync_all();
         let final_path = dir.join(name);
         let _ = fs::remove_file(&final_path);
         fs::rename(&part_path, &final_path).map_err(|e| format!("Couldn't finish {name}: {e}"))?;
         let _ = fs::remove_file(&list_path);
+        let _ = fs::remove_file(dir.join(format!("{name}.pieces"))); // until 0.4.0
     }
     Ok(())
+}
+
+/// Keeps every connection open for the next piece: a new one starts slowly each time.
+fn connections(n: usize) -> Result<ureq::Agent, String> {
+    Ok(ureq::AgentBuilder::new()
+        // Windows' own TLS and certificate store, like curl.exe: antivirus "web shields" that check HTTPS
+        // install their own root certificate there, and a built-in list of roots would reject them.
+        .tls_connector(Arc::new(native_tls::TlsConnector::new().map_err(|e| e.to_string())?))
+        .try_proxy_from_env(true)
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(30))
+        .max_idle_connections(2 * n)
+        .max_idle_connections_per_host(n)
+        .user_agent(concat!("Ivy/", env!("CARGO_PKG_VERSION")))
+        .build())
 }
 
 fn piece_len(size: u64, p: u64) -> u64 {
@@ -304,7 +345,7 @@ fn fetch_piece(agent: &ureq::Agent, part: &Part, p: u64, done: &AtomicU64) -> Re
     let mut reader = resp.into_reader();
     let mut buf = vec![0u8; 256 << 10];
     let mut pos = from;
-    let result = loop {
+    let result = 'piece: loop {
         let n = match reader.read(&mut buf) {
             Ok(0) => break if pos == end { Ok(()) } else { Err("the connection closed early".to_string()) },
             Ok(n) if pos + n as u64 > end => break Err("the server sent too much".to_string()),
@@ -320,7 +361,7 @@ fn fetch_piece(agent: &ureq::Agent, part: &Part, p: u64, done: &AtomicU64) -> Re
                     pos += w as u64;
                     done.fetch_add(w as u64, Ordering::Relaxed);
                 }
-                Err(e) => return Err(format!("couldn't write to disk: {e}")),
+                Err(e) => break 'piece Err(format!("couldn't write to disk: {e}")),
             }
         }
     };
@@ -338,7 +379,7 @@ fn sha256(file: &File, size: u64, mut progress: impl FnMut(u64)) -> Result<Strin
         let read = file.seek_read(&mut buf, pos);
         let n = read.map_err(|e| format!("Couldn't read the download back: {e}"))?;
         if n == 0 {
-            return Err("The download is shorter than it should be. Press Retry.".to_string());
+            return Err("The download is incomplete. Download it again.".to_string());
         }
         hasher.update(&buf[..n]);
         pos += n as u64;
@@ -367,7 +408,12 @@ impl Progress {
                 let now = done.load(Ordering::Relaxed);
                 let message = paused2.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let state = if message.is_some() { "retrying" } else { "downloading" };
-                speed = if message.is_some() { 0.0 } else { 0.8 * speed + 0.2 * (now.saturating_sub(prev) as f64 * 2.0) };
+                let just_now = now.saturating_sub(prev) as f64 * 2.0;
+                speed = match message {
+                    Some(_) => 0.0,
+                    None if just_now > 3.0 * speed => just_now, // just (re)connected: catch up at once, or the time left starts far too long
+                    None => 0.8 * speed + 0.2 * just_now,
+                };
                 prev = now;
                 model.set(&app, Status { state, done: now, total, speed, message: message.unwrap_or_default() });
             }
@@ -387,5 +433,34 @@ impl Progress {
     fn stop(self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.thread.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How quick a real server sends over that many connections, one number per run, as what is still coming would slow the next one:
+    /// `IVY_CONNECTIONS=16 [IVY_REWRITE=1] cargo test --lib --release download_speed -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn download_speed() {
+        let n: usize = std::env::var("IVY_CONNECTIONS").ok().and_then(|n| n.parse().ok()).unwrap_or(WORKERS);
+        let model = if std::env::var_os("IVY_REWRITE").is_some() { &REWRITE } else { &SPEECH };
+        let (name, size, _) = *model.files.last().unwrap();
+        let path = std::env::temp_dir().join("ivy-download-speed.part");
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        file.set_len(size).unwrap();
+        let list = File::create(path.with_extension("pieces")).unwrap();
+        let part = Arc::new(Part { url: format!("{}/{name}", model.base_url), size, file, pieces: Mutex::new(list) });
+        let (agent, done, next) = (connections(n).unwrap(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        for _ in 0..n {
+            let (agent, part, done, next) = (agent.clone(), part.clone(), done.clone(), next.clone());
+            std::thread::spawn(move || while fetch_piece(&agent, &part, next.fetch_add(1, Ordering::SeqCst) % size.div_ceil(PIECE), &done).is_ok() {});
+        }
+        std::thread::sleep(Duration::from_secs(4));
+        let (a, t) = (done.load(Ordering::SeqCst), std::time::Instant::now());
+        std::thread::sleep(Duration::from_secs(10));
+        println!("{name}, {n} connections: {:.1} MB/s", (done.load(Ordering::SeqCst) - a) as f64 / t.elapsed().as_secs_f64() / 1e6);
     }
 }

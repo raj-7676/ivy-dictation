@@ -2,6 +2,54 @@
 
 All notable changes to Ivy. Downloads are on the [Releases page](https://github.com/raj-7676/ivy-dictation/releases).
 
+## 0.4.1 (2026-12-27)
+
+**New**
+
+- **Ivy times your own PC and says what is best for it.** On the first start it writes one minute of recorded speech on your processor and on your graphics card, and does the same with Grammar and Formal if you have them. The setup and **Settings > Performance** show the seconds, how much RAM and graphics memory every option takes, and what other programs use right now, with green, yellow and red marks. The best option is picked for you, and you can pick another: **Both together**, **Processor** or **Graphics card**. The test waits while you dictate and runs again after an update of Ivy or of your graphics driver, or when you press **Run speed test**. This replaces the GPU or CPU switch, the GPU sharing switch and its limit.
+- **What is best depends on how you use Ivy.** Only speech to text? With a graphics card of 6 GB or more everything runs there, and nothing is faster. With Grammar and Formal, Ivy weighs their 3 GB too. If you don't need those two, turn them off right where Settings shows the memory they take: no slider after each paste, and 3 GB less in use.
+- **Click the processor or the graphics card in the picture to switch.** Liquid gold reaches over in long strands, takes hold of the other one and lets go. It is a film that was rendered beforehand, so it is sharp and smooth on every PC and needs no graphics power.
+- **The setup starts at once.** Both intro films are gone. Beside the setup's steps Ivy downloads everything you asked for and then times your PC, while black magnetic liquid creeps round a ring, exactly as far as the work has come. Every step can be opened at any time.
+- **Original | Grammar | Formal is there right away,** together with "Pasted to...", and leaves after 3 seconds instead of 7. It stays as long as your pointer is on it.
+
+**Faster and lighter**
+
+- **Long dictations are ready in seconds, also without a graphics card.** Ivy writes your text in parts while you are still talking, so only the last minute is left when you stop. If you correct yourself right where a part ends, Ivy notices and ends it earlier. On an i7-13620H, 2 minutes of speech took 2.2 seconds instead of 16, and 5 minutes 2.8 instead of 37.
+- **Almost 3x faster without a graphics card,** on most Intel processors since 2021 and AMD since Ryzen 7000. On an i7-13620H the work for two and a half minutes of speech went from 51 to 18 seconds. Older processors are as fast as before.
+- **Your text is there about twice as fast after you let go.** A graphics card falls asleep after a few seconds without work, and every dictation used to wake it first. Ivy now wakes it when you press the key and keeps it awake while you talk, with less than 1% of its time. Ivy also stopped waiting for Windows to close the microphone (0.14 seconds, on every PC). A 24-second dictation on a GeForce RTX 4060: 0.4 seconds instead of 0.95.
+- **Ivy writes several words at a time.** A small helper model guesses the next words, and Ivy's speech model checks up to eight of them in one go. Every word is still the speech model's own choice: in 24 real dictations the text was exactly the same. Those dictations (7 minutes of speech) took 10 seconds of work on a GeForce RTX 4060 instead of 16, so the graphics card is free again sooner. Ivy tries it out on your PC when it starts and uses it only where it is faster and the text stays the same.
+- **Your graphics card stays free for other programs.** Both of Ivy's models used to lie on it, and on an 8 GB card 7.2 GB were in use, other programs included. With **Both together** Ivy takes next to nothing of the card while it waits and listens, and 3 GB while you use Grammar or Formal. With **Graphics card** everything is there on purpose, 6.3 GB, and Grammar and Formal step aside if another program needs the room.
+- **Up to 3.5 GB less RAM.** When Ivy works on the processor, Windows kept each model's file in memory beside Ivy's own copy of it. Speech now takes 3.1 GB instead of 4.5, and together with Grammar and Formal 6.4 GB instead of 9.8.
+- **Grammar and Formal are quicker on the processor.** Ivy keeps the model's prepared instructions, so the first pick starts in half the time. It checks several of your own words at once while it writes. And if you used Grammar or Formal last time, Ivy starts writing it right after it types, before you reach for the slider.
+- **Other programs stay smooth on small graphics chips.** A chip built into the processor used to work through a whole sentence before it drew anything else. Ivy now hands it small pieces with a gap after each. On an Intel UHD chip an animated page next to Ivy went from 77 to 125 pictures a second, and its longest stop from 0.2 seconds to 0.04. Fast cards lose no time.
+- **Charger out, charger in: Ivy moves at once.** On battery Ivy works on the processor. It used to move only at your next dictation, and until then its models stayed on the graphics card. Now it moves about two seconds after the charger does, and the old model keeps working until the new one is ready.
+- **Downloads use 24 connections instead of 8,** in smaller pieces, so a quick line is used better and a dropped connection loses less.
+
+**Fixed**
+
+- **Long texts without any commas or full stops.** About a quarter of all longer dictations came out as one endless sentence, often in small letters. Now nearly all of them have proper sentences, with the same words.
+- **The personal dictionary changed words that had nothing to do with it.** Whatever looked or sounded a little like a word you taught became that word: with "Yash" and "Notion" in it, "cash" was written as "Yash" and "option" as "Notion", "Windows 10" turned into a taught "Windows 11", and names in email addresses changed too. With 107 taught words, 45 of 7,467 words in real dictations came out wrong; now none. Real near misses ("Flexit" for "Flexyt") are still corrected, about as many as before.
+- **A phrase taught in small letters lost its capitals,** also at the start of a sentence, and a full stop behind it could disappear. A word typed again with other capitals now replaces the old spelling.
+- **Snippets are found more often.** Ivy's speech model now knows your trigger phrases, and "my wifi password" also works when it is written "my Wi-Fi password". Grammar and Formal leave your saved texts exactly as you saved them.
+- **Fields in Ivy's window offered words you had typed before, and turned white.** That came from the browser part of the window, which kept these words, also ones you had removed. It is off, and what it kept is deleted.
+- **With several hundred words in the personal dictionary, nothing was written any more.** The model is now told about the newest ones, and Ivy corrects by all of them, as before. That check is also much quicker with a long list: 5,000 words took 3.7 seconds after every dictation.
+- **8 to 12 seconds of waiting when the charger moved while you were talking.** Ivy now finishes on the side it began on.
+- **Ivy kept its speech model in memory after a cancelled dictation,** or after one stray tap of the key, also when it had stepped aside for a game or was paused. That was up to 3 GB of the graphics card.
+- **Ivy could stay on the processor after a game** until it was restarted, if you were dictating in the very moment in which the graphics card was free again. And the first dictation after a pause could be lost while a game was running.
+- **"Retry" on a recording froze Ivy's window** until the text was there, 7 seconds for a minute of speech and much longer on a slow PC. "Check for updates" without a good connection and "Clear all" could do the same.
+- **The warning about a taken shortcut stayed** until you restarted Ivy, even after the other app was closed. Ivy now takes the shortcut as soon as it is free, and the warning goes away.
+- **A slow first dictation after switching between graphics card and processor in Settings.** The model was loaded and thrown out again.
+- **History took different dictations for "similar attempts"** and folded them away if they weren't written in Latin letters.
+- **A damaged settings file cost you your dictionary, your snippets and your statistics** (after a power cut, for example). It is now put aside instead of overwritten. And a damaged speech model, with which Ivy wrote nothing at all, is noticed and downloaded again.
+
+**Safer, and easier for everybody**
+
+- **Updates are signed.** Ivy installs an update only if its maker signed it. The key isn't at GitHub, so a stolen account isn't enough to send out a bad one.
+- **Closer to what Ivy promises about your data:** deleted recordings are overwritten in place, also when you delete a single one; a cancelled recording is wiped from memory too; settings and history survive a power cut in the middle of saving.
+- **Ivy asks for less.** It learns the name of the program you dictate into without any access to it, the overlay may use only the few functions it needs, and with Ctrl + Shift as the key Ivy looks at the rest of the keyboard only while one of the two is down.
+- **History, dialogs and all fields work with the keyboard and with screen readers,** nothing moves if Windows' animation effects are off, and with very large text (200% in Windows) everything still fits the window.
+- **All known security holes in the packages Ivy is built from are closed,** and Windows' protection against misuse of the program itself (Control Flow Guard) is on.
+
 ## 0.4.0 (2026-12-25)
 
 - **Original | Grammar | Formal.** Right after Ivy types, a small slider shows for a few seconds. Slide it to Grammar and the mistakes are fixed, or to Formal for a business tone; the text changes in place. Original always brings back exactly what you said. It runs on your PC like everything else, with a second model that Ivy downloads only when you ask (2.7 GB, in Settings). On a GeForce RTX 4060 a sentence takes about a third of a second, on an i7 processor 1 to 4 seconds. Formal works in English. It replaces Touch Up and the old Tone screen.

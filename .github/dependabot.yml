@@ -6,6 +6,9 @@ updates:
     directory: "/src-tauri"
     schedule:
       interval: "monthly"
+    # A taken-over package is mostly noticed within days. Security updates come at once all the same.
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     groups:
       rust:
@@ -20,6 +23,9 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+    # A taken-over package is mostly noticed within days. Security updates come at once all the same.
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 10
     groups:
       frontend:
@@ -34,6 +40,9 @@ updates:
     directory: "/"
     schedule:
       interval: "monthly"
+    # A taken-over package is mostly noticed within days. Security updates come at once all the same.
+    cooldown:
+      default-days: 7
     groups:
       actions:
         patterns: ["*"]

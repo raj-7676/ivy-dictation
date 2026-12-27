@@ -9,6 +9,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "gguf.h"
+#include "ivy-fast.h" // IVY PATCH
 
 #include <algorithm>
 #include <cassert>
@@ -158,6 +159,8 @@ struct clip_ctx {
     ggml_backend_t backend = nullptr;
     ggml_backend_t backend_cpu = nullptr;
     ggml_backend_buffer_ptr buf;
+    ggml_context_ptr        ctx_fast;  // IVY PATCH: weights in the processor's fast order (ivy-fast.h)
+    ggml_backend_buffer_ptr buf_fast;
 
 
     int max_nodes = 8192;
@@ -2039,6 +2042,22 @@ struct clip_model_loader {
             throw std::runtime_error(string_format("%s: failed to init ggml context\n", __func__));
         }
 
+        // IVY PATCH: on the processor alone, the audio encoder's 16-bit weights change while loading. The three small
+        // convolutions get 32 bits: processors multiply those several times faster. The large matrices get 8 bits, in the order
+        // the processor's VNNI instructions read fastest; without such instructions they stay as in the file.
+        const bool ear_on_cpu = ctx_clip.backend == ctx_clip.backend_cpu && model.modality == CLIP_MODALITY_AUDIO;
+        ggml_backend_buffer_type_t fast_buft = ear_on_cpu ? ivy_fast_buft() : nullptr;
+        ctx_clip.ctx_fast.reset(ggml_init(params));
+        auto fast = [&](const ggml_tensor * t) {
+            const std::string name = t->name;
+            const bool multiplied = name.rfind("a.blk.", 0) == 0 || name.rfind("mm.a.", 0) == 0 || name == "a.conv_out.weight";
+            return fast_buft && multiplied && t->type == GGML_TYPE_F16 && ggml_n_dims(t) == 2 && ivy_fast_fits(fast_buft, GGML_TYPE_Q8_0, t->ne[0], t->ne[1]);
+        };
+
+        auto wide = [&](const ggml_tensor * t) {
+            return ear_on_cpu && t->type == GGML_TYPE_F16 && strncmp(t->name, "a.conv2d.", 9) == 0;
+        };
+
         // helper function
         std::unordered_set<std::string> loaded_tensor_names;
         auto get_tensor = [&](const std::string & name, bool required = true) {
@@ -2052,7 +2071,9 @@ struct clip_model_loader {
             }
             if (cur) {
                 tensors_to_load.push_back(cur);
-                ggml_tensor * data_tensor = ggml_dup_tensor(ctx_clip.ctx_data.get(), cur);
+                ggml_tensor * data_tensor = fast(cur) ? ggml_new_tensor_2d(ctx_clip.ctx_fast.get(), GGML_TYPE_Q8_0, cur->ne[0], cur->ne[1])
+                                          : wide(cur) ? ggml_new_tensor(ctx_clip.ctx_data.get(), GGML_TYPE_F32, GGML_MAX_DIMS, cur->ne)
+                                                      : ggml_dup_tensor(ctx_clip.ctx_data.get(), cur);
                 ggml_set_name(data_tensor, cur->name);
                 loaded_tensor_names.insert(name);
                 cur = data_tensor;
@@ -3472,11 +3493,21 @@ struct clip_model_loader {
             ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(ctx_clip.backend);
             ctx_clip.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_data.get(), buft));
             ggml_backend_buffer_set_usage(ctx_clip.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            std::vector<float> ivy_wide; // IVY PATCH
+            if (ggml_get_first_tensor(ctx_clip.ctx_fast.get())) {
+                ctx_clip.buf_fast.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_clip.ctx_fast.get(), fast_buft));
+                if (!ctx_clip.buf_fast) {
+                    throw std::runtime_error(string_format("%s: not enough memory\n", __func__));
+                }
+                ggml_backend_buffer_set_usage(ctx_clip.buf_fast.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            }
             // read the weight from file
             if (!ctx_clip.no_alloc) {
                 size_t data_loaded = 0;
                 for (auto & t : tensors_to_load) {
                     ggml_tensor * cur = ggml_get_tensor(ctx_clip.ctx_data.get(), t->name);
+                    ggml_tensor * eight = cur ? nullptr : ggml_get_tensor(ctx_clip.ctx_fast.get(), t->name); // IVY PATCH
+                    cur = cur ? cur : eight;
                     GGML_ASSERT(cur && "tensor not found in ctx_data");
                     auto it_off = tensor_offset.find(t->name);
                     GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
@@ -3485,8 +3516,22 @@ struct clip_model_loader {
                     if (!fin) {
                         throw std::runtime_error(string_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                     }
-                    size_t num_bytes = ggml_nbytes(cur);
-                    if (ggml_backend_buft_is_host(buft)) {
+                    size_t num_bytes = ggml_nbytes(eight ? t : cur);
+                    if (eight) { // IVY PATCH: 16 bits in the file, 8 bits in memory
+                        const int64_t n = ggml_nelements(t);
+                        read_buf.resize(num_bytes);
+                        fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
+                        ivy_wide.resize(n);
+                        ggml_cpu_fp16_to_fp32(reinterpret_cast<const ggml_fp16_t *>(read_buf.data()), ivy_wide.data(), n);
+                        read_buf.resize(ggml_nbytes(eight));
+                        ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(ivy_wide.data(), read_buf.data(), n);
+                        ggml_backend_tensor_set(eight, read_buf.data(), 0, read_buf.size());
+                    } else if (cur->type != t->type) { // IVY PATCH: 16 bits in the file, 32 bits in memory
+                        num_bytes = ggml_nbytes(t);
+                        read_buf.resize(num_bytes);
+                        fin.read(reinterpret_cast<char *>(read_buf.data()), num_bytes);
+                        ggml_cpu_fp16_to_fp32(reinterpret_cast<const ggml_fp16_t *>(read_buf.data()), (float *) cur->data, ggml_nelements(t));
+                    } else if (ggml_backend_buft_is_host(buft)) {
                         // for the CPU and Metal backend, we can read directly into the tensor
                         fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                     } else {

@@ -225,6 +225,11 @@ void ggml_gemm_mxfp4_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs,
 void ggml_gemm_mxfp4_8x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemm_q8_0_4x4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemm_q8_0_4x8_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+// IVY PATCH: Q8_0 weights for VNNI (arch/x86/repack.cpp): panels of 8 rows, as [8 groups of 4 values][8 rows][4 bytes], every
+// byte stored as q + 128. The other side is plain block_q8_0 rows plus {float d; int32 comp} per block (vy_aux).
+int  ggml_ivy_vnni(void);  // 0 = this processor has none, 1 = AVX-VNNI, 2 = AVX-512 VNNI
+void ggml_q8_0_vnni_comp(const void * GGML_RESTRICT q8_row, void * GGML_RESTRICT aux, int64_t k);
+void ggml_gemm_q8_0_8x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, const void * GGML_RESTRICT vy_aux, int nr, int nc);
 #if defined __riscv_zvfh
 void ggml_quantize_mat_q8_0_4x1_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
 void ggml_quantize_mat_q8_K_4x1_generic(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);

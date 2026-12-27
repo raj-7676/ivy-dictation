@@ -1,5 +1,5 @@
 name: 🐛 Bug Report
-description: Report a reproducible software bug or crash in IVY Transcriber.
+description: Report a reproducible software bug or crash in Ivy.
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -30,10 +30,11 @@ body:
     id: environment
     attributes:
       label: System & Environment Information
-      description: OS version, hardware specs, GPU type.
+      description: Your PC, and what Ivy shows about it.
       value: |
-        - OS: Windows 10 / 11
-        - GPU: NVIDIA / AMD / Intel / CPU
-        - IVY Version: 0.1.0
+        - Windows version:
+        - Processor and graphics card:
+        - Ivy version (Settings, Check for updates):
+        - Settings > Performance shows:
     validations:
       required: true

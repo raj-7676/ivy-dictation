@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { HoneyButton } from './HoneyControls';
 import { Pause, Play } from 'lucide-react';
+import { useEscape } from '../utils/useEscape';
 
 const MAX_MINUTES = 24 * 60;
 
@@ -24,6 +25,7 @@ export const PauseControl: React.FC = () => {
     };
   }, []);
 
+  useEscape(open, () => setOpen(false));
   // Click outside closes the menu.
   useEffect(() => {
     if (!open) return;
@@ -68,6 +70,7 @@ export const PauseControl: React.FC = () => {
     <div ref={box} className="relative">
       <button
         onClick={() => setOpen(!open)}
+        aria-expanded={open}
         title="Pause Ivy"
         className="flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[12px] font-medium text-white/70 hover:text-white hover:bg-white/[0.08] transition-colors"
       >
@@ -88,6 +91,7 @@ export const PauseControl: React.FC = () => {
           <div className="flex items-center gap-1.5">
             <input
               type="number"
+              aria-label="How long"
               min={1}
               value={amount}
               onChange={(e) => setAmount(e.target.value)}
@@ -96,6 +100,7 @@ export const PauseControl: React.FC = () => {
             />
             <div className="relative flex-1">
               <select
+                aria-label="Minutes or hours"
                 value={unit}
                 onChange={(e) => setUnit(e.target.value as 'minutes' | 'hours')}
                 className="w-full px-2 py-1.5 rounded-lg text-[12px] text-white/85 bg-[#1d1916] outline-none"
@@ -111,7 +116,7 @@ export const PauseControl: React.FC = () => {
               Pause
             </button>
           </div>
-          <span className={`text-[12px] ${error ? 'text-amber-300' : 'text-white/55'}`}>{error ?? 'Up to 24 hours.'}</span>
+          <span role="status" className={`text-[12px] ${error ? 'text-amber-300' : 'text-white/55'}`}>{error ?? 'Up to 24 hours.'}</span>
         </div>
       )}
     </div>

@@ -15,9 +15,9 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({ settings, onUpda
     e.preventDefault();
     const trimmed = newWord.trim();
     if (!trimmed) return void document.getElementById('dictionary-input')?.focus();
-    if (!settings.personalDictionary.some((w) => w.toLowerCase() === trimmed.toLowerCase())) {
-      onUpdateSettings({ personalDictionary: [...settings.personalDictionary, trimmed] });
-    }
+    // The same word again, in other capitals, is a new spelling of it.
+    const others = settings.personalDictionary.filter((w) => w.toLowerCase() !== trimmed.toLowerCase());
+    onUpdateSettings({ personalDictionary: [...others, trimmed] });
     setNewWord('');
   };
 
@@ -60,6 +60,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({ settings, onUpda
             onChange={(e) => setNewWord(e.target.value)}
             maxLength={100}
             placeholder="Add a word or phrase"
+            aria-label="Word or phrase"
             className="flex-1 w-full rounded-xl bg-white/[0.06] text-white placeholder:text-white/50 outline-none focus:bg-white/[0.09] transition-colors duration-150 px-4 py-3 text-[14px]"
           />
           <HoneyButton
@@ -120,6 +121,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({ settings, onUpda
               maxLength={80}
               onChange={(e) => setTrigger(e.target.value)}
               placeholder='When I say… (e.g. "my email address")'
+              aria-label="When I say"
               className="w-full rounded-xl bg-white/[0.06] text-white placeholder:text-white/50 outline-none focus:bg-white/[0.09] transition-colors duration-150 px-4 py-3 text-[14px]"
             />
             <textarea
@@ -129,6 +131,7 @@ export const DictionaryView: React.FC<DictionaryViewProps> = ({ settings, onUpda
               rows={3}
               onChange={(e) => setSnippetText(e.target.value)}
               placeholder="…type this (e.g. you@example.com)"
+              aria-label="Type this"
               className="w-full rounded-xl bg-white/[0.06] text-white placeholder:text-white/50 outline-none focus:bg-white/[0.09] transition-colors duration-150 px-4 py-3 text-[14px] resize-none"
             />
             <HoneyButton type="submit"

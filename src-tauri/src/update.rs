@@ -1,8 +1,9 @@
 //! "Check for updates" (Yash, 2026-10-08). Ivy goes online for this only when the user presses the button in
 //! Settings: one request to GitHub for the latest release, compared with the running version. "Download &
-//! install" fetches that release's setup, checks it against the release's SHA256SUMS.txt, starts it in
-//! passive mode with /R (it removes the old version but keeps data, model and settings, then reopens Ivy:
-//! see installer/installer.nsi) and quits Ivy so the files can be replaced. Nothing ever runs by itself.
+//! install" fetches that release's setup, checks it against the release's SHA256SUMS.txt, and that list against the
+//! signature of Ivy's maker (since 0.4.1), starts it in passive mode with /R (it removes the old version but keeps data,
+//! model and settings, then reopens Ivy: see installer/installer.nsi) and quits Ivy so the files can be replaced. Nothing
+//! ever runs by itself.
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -13,6 +14,10 @@ use tauri::Emitter;
 
 const LATEST: &str = "https://api.github.com/repos/raj-7676/ivy-dictation/releases/latest";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
+/// The public half of the key that signs every release's SHA256SUMS.txt (scripts/package-installer.mjs). The other half is only
+/// on the maker's own PC. So whoever got into the GitHub account could put files there, but none that Ivy installs, and no
+/// older setup under a newer number either, because the list names the version.
+const SIGNED_BY: &str = "RWScgo3aotTMowiUab2HdMKJmFfKqGkeZ8iExhfeE88WgqDkED9vSvwu";
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +61,7 @@ struct Release {
     setup_url: String,
     setup_name: String,
     sums_url: String,
+    signature_url: String,
 }
 
 fn latest_release() -> Result<Release, String> {
@@ -80,6 +86,7 @@ fn latest_release() -> Result<Release, String> {
         page: v["html_url"].as_str().unwrap_or("https://github.com/raj-7676/ivy-dictation/releases/latest").to_string(),
         setup_url: asset(&setup_name),
         sums_url: asset("SHA256SUMS.txt"),
+        signature_url: asset("SHA256SUMS.txt.minisig"),
         setup_name,
         version,
     })
@@ -93,7 +100,23 @@ fn store_guard() -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+/// Whether the holder of the key signed exactly this list.
+fn signed(sums: &str, signature: &str) -> Result<(), String> {
+    use minisign_verify::{PublicKey, Signature};
+    let check = || PublicKey::from_base64(SIGNED_BY)?.verify(sums.as_bytes(), &Signature::decode(signature)?, false);
+    check().map_err(|_: minisign_verify::Error| "that release isn't signed by Ivy's maker, so it was not installed".to_string())
+}
+
+fn folder() -> std::path::PathBuf {
+    std::env::temp_dir().join("Ivy-update")
+}
+
+/// At start: the setup of the last update has done its work.
+pub fn clean_up() {
+    let _ = std::fs::remove_dir_all(folder());
+}
+
+#[tauri::command(async)]
 pub fn check_for_update() -> Result<UpdateInfo, String> {
     store_guard()?;
     let r = latest_release()?;
@@ -119,19 +142,22 @@ fn download_setup(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> 
     if !is_newer(&r.version, CURRENT) {
         return Err("Ivy is already up to date".into());
     }
-    if r.setup_url.is_empty() || r.sums_url.is_empty() {
+    if r.setup_url.is_empty() || r.sums_url.is_empty() || r.signature_url.is_empty() {
         return Err("that release has no setup file yet".into());
     }
     let agent = agent()?;
-    let sums = agent.get(&r.sums_url).call().map_err(plain)?.into_string().map_err(|e| e.to_string())?;
+    let text = |url: &str| agent.get(url).call().map_err(plain)?.into_string().map_err(|e| e.to_string());
+    let sums = text(&r.sums_url)?;
+    signed(&sums, &text(&r.signature_url)?)?;
     let expected = sums
         .lines()
         .find_map(|l| l.split_once("  ").filter(|(_, name)| name.trim() == r.setup_name).map(|(h, _)| h.trim().to_lowercase()))
         .ok_or("the release's checksum list doesn't mention its setup file")?;
 
-    let dir = std::env::temp_dir().join("Ivy-update");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(&r.setup_name);
+    // A new, empty folder: a setup also loads what lies next to it.
+    clean_up();
+    std::fs::create_dir_all(folder()).map_err(|e| e.to_string())?;
+    let path = folder().join(&r.setup_name);
     let resp = agent.get(&r.setup_url).call().map_err(plain)?;
     let total: u64 = resp.header("Content-Length").and_then(|v| v.parse().ok()).unwrap_or(0);
     let mut reader = resp.into_reader();
@@ -145,7 +171,7 @@ fn download_setup(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> 
         hasher.update(&buf[..n]);
         file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         done += n as u64;
-        let pct = if total > 0 { done * 100 / total } else { 0 };
+        let pct = (done * 100).checked_div(total).unwrap_or(0);
         if pct != last_pct {
             last_pct = pct;
             let _ = app.emit("ivy://update-progress", pct);
@@ -162,7 +188,17 @@ fn download_setup(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> 
 
 #[cfg(test)]
 mod tests {
-    use super::is_newer;
+    use super::{is_newer, signed};
+
+    #[test]
+    fn only_a_list_that_was_signed_and_not_changed_since() {
+        const LIST: &str = "aaaa  Ivy_0.0.0_x64-setup.exe\n";
+        const SIGNATURE: &str = "untrusted comment: signature from tauri secret key\nRUScgo3aotTMoymIzgTt18JulLiWbJSl0skrllHmyA+6jm7GbFxyeMszbIv9aadhUhG2cF1XP5ql0gOsIVzMdiwTXewK2XTazgM=\ntrusted comment: timestamp:1798348615	file:list.txt\niAqRShin3TXyM65Q/L/+Lcd9q9zcQYch5E+rZoavFjipfjpPn4IyJO0Z/CjFvY7VQU4wx2Q823rX89fX8Ou8AA==\n";
+        assert_eq!(signed(LIST, SIGNATURE), Ok(()));
+        assert!(signed(&LIST.replace("0.0.0", "9.9.9"), SIGNATURE).is_err());
+        assert!(signed(LIST, "").is_err());
+        assert!(signed(LIST, &SIGNATURE.replace("list.txt", "other.txt")).is_err());
+    }
 
     #[test]
     fn versions_compare_by_number() {

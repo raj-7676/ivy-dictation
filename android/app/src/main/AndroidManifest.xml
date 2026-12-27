@@ -20,7 +20,7 @@
     </queries>
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
@@ -43,11 +43,12 @@
         </activity>
         <!-- Phone engine test screen: no launcher icon; open with
              adb shell am start -n com.glowco.ivy/com.example.lab.EngineLabActivity
+             in a debug build only (src/debug/AndroidManifest.xml): in the published app no other app may open it.
              Portrait only and no restart on rotation or other screen changes, like MainActivity: a restart in the
              middle of its speed test used to free the engine under the test (crash, CMF 2026-11-10). -->
         <activity
             android:name=".lab.EngineLabActivity"
-            android:exported="true"
+            android:exported="false"
             android:label="Ivy Engine Lab"
             android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|fontScale|uiMode"

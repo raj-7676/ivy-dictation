@@ -1,0 +1,22 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "capsule",
+  "description": "The overlay: much less than Ivy's window",
+  "windows": [
+    "capsule"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "core:event:allow-emit",
+    "allow-get-settings",
+    "allow-show-main-window",
+    "allow-hide-capsule-window",
+    "allow-retry-transcription",
+    "allow-set-text-tone",
+    "allow-warm-rewriter",
+    "allow-aim-tone",
+    "allow-download-rewrite-model",
+    "allow-cancel-dictation"
+  ]
+}

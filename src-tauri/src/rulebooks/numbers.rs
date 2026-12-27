@@ -131,7 +131,7 @@ fn big_amounts(toks: Vec<String>) -> Vec<String> {
                 return tok.clone();
             }
             let Ok(v) = groups.concat().parse::<u64>() else { return tok.clone() };
-            let indian_commas = groups.len() >= 3 && groups.last().map_or(false, |g| g.len() == 3)
+            let indian_commas = groups.len() >= 3 && groups.last().is_some_and(|g| g.len() == 3)
                 && groups[1..groups.len() - 1].iter().all(|g| g.len() == 2);
             let western_commas = groups.len() >= 3 && groups[1..].iter().all(|g| g.len() == 3);
             let indian = l.ends_with('₹') || (indian_commas && !l.ends_with(['$', '€', '£']));
@@ -203,7 +203,7 @@ fn month_at(toks: &[String], i: usize) -> Option<String> {
     if !MONTHS.contains(&w.as_str()) {
         return None;
     }
-    let capitalized = toks[i].chars().find(|c| c.is_alphabetic()).map_or(false, |c| c.is_uppercase());
+    let capitalized = toks[i].chars().find(|c| c.is_alphabetic()).is_some_and(|c| c.is_uppercase());
     if (w == "may" || w == "march") && !capitalized {
         let prev = if i > 0 { core_lower(&toks[i - 1]) } else { String::new() };
         if !MONTH_LEAD.contains(&prev.as_str()) {
@@ -394,7 +394,7 @@ fn times(toks: Vec<String>) -> Vec<String> {
 
 /// "7" -> "7", "7:30" -> "7:30", "7.30" -> "7:30" (a clock time, not a decimal, because am/pm follows).
 fn normalize_clock(d: &str) -> Option<String> {
-    let parts: Vec<&str> = d.split(|c| c == ':' || c == '.').collect();
+    let parts: Vec<&str> = d.split([':', '.']).collect();
     let h: u64 = parts.first()?.parse().ok()?;
     if !(1..=12).contains(&h) {
         return None;
@@ -506,7 +506,7 @@ fn number_words(toks: Vec<String>) -> Vec<String> {
     for t in toks {
         let (l, c, r) = split3(&t);
         let lc = c.to_lowercase();
-        if lc.contains('-') && lc.split('-').all(|p| is_number_word(p)) {
+        if lc.contains('-') && lc.split('-').all(is_number_word) {
             let parts: Vec<&str> = c.split('-').collect();
             for (k, p) in parts.iter().enumerate() {
                 let lead = if k == 0 { l } else { "" };
@@ -523,7 +523,7 @@ fn number_words(toks: Vec<String>) -> Vec<String> {
     while i < flat.len() {
         // 3+ single digits said one by one: a code, PIN, port or phone number
         let mut k = i;
-        while k < flat.len() && small(&words[k]).map_or(false, |d| d <= 9) && (k == i || split3(&flat[k - 1]).2.is_empty()) {
+        while k < flat.len() && small(&words[k]).is_some_and(|d| d <= 9) && (k == i || split3(&flat[k - 1]).2.is_empty()) {
             k += 1;
         }
         if k - i >= 3 {
@@ -556,7 +556,7 @@ fn number_words(toks: Vec<String>) -> Vec<String> {
             if next == "point" && split3(&flat[i + used - 1]).2.is_empty() {
                 let mut dec = String::new();
                 let mut k = i + used + 1;
-                while k < flat.len() && (small(&words[k]).map_or(false, |d| d <= 9) || words[k].len() == 1 && is_digits(&words[k])) {
+                while k < flat.len() && (small(&words[k]).is_some_and(|d| d <= 9) || words[k].len() == 1 && is_digits(&words[k])) {
                     dec.push_str(&small(&words[k]).map_or(words[k].clone(), |d| d.to_string()));
                     k += 1;
                     if !split3(&flat[k - 1]).2.is_empty() {
@@ -715,7 +715,7 @@ fn phone(toks: Vec<String>) -> Vec<String> {
     let mut i = 0;
     while i < toks.len() {
         let w = core_lower(&toks[i]);
-        let prev_num = out.last().map_or(false, |t| is_digits(split3(t).1));
+        let prev_num = out.last().is_some_and(|t| is_digits(split3(t).1));
         if w == "plus" && bare(&toks[i]) && !prev_num && i + 2 < toks.len() {
             let (l1, c1, r1) = split3(&toks[i + 1]);
             let c2 = split3(&toks[i + 2]).1;

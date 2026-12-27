@@ -12,10 +12,13 @@ import { Readable } from 'node:stream';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const RELEASE = 'https://github.com/raj-7676/ivy-dictation/releases/download/v0.2.6';
+const RELEASES = 'https://github.com/raj-7676/ivy-dictation/releases/download/';
+// The speech model hasn't changed since 0.2.6. The helper came with 0.4.1.
+const release = (name) => (name.startsWith('ivy-helper') ? 'v0.4.1' : 'v0.2.6');
 const SHA256 = {
   'ivy-lite-Q8_0.gguf': 'da50c4dcfc9bb36baeca3a5dedb742988dbe1058ab282dbb62d8a31be27795ed',
   'mmproj-ivy-lite-f16.gguf': '07ed1cc9c96c19aba84354b9135c69332747a98d50363a321bf1418aececfc00',
+  'ivy-helper-Q4_K_M.gguf': 'dafd91c59391363efbc7cf4d1c46bb52a182e1f121cf44cfa3a7828dbc0f67d3',
 };
 const root = path.dirname(fileURLToPath(import.meta.url));
 const liteDir = path.join(root, '..', 'src-tauri', 'models', 'ivy-lite');
@@ -34,9 +37,14 @@ for (const [name, expected] of Object.entries(SHA256)) {
     console.log(`skip (already present, hash ok): ${name}`);
     continue;
   }
-  const url = `${RELEASE}/${name}`;
+  const url = `${RELEASES}${release(name)}/${name}`;
   console.log(`downloading ${url}`);
   const res = await fetch(url, { redirect: 'follow' });
+  if (!res.ok && name.startsWith('ivy-helper')) {
+    // Ivy writes the same text without it, only slower. Building a setup file needs it.
+    console.warn(`not there yet, left out: ${url} -> HTTP ${res.status}`);
+    continue;
+  }
   if (!res.ok || !res.body) throw new Error(`${url} -> HTTP ${res.status}`);
   await pipeline(Readable.fromWeb(res.body), createWriteStream(`${dest}.tmp`));
   if ((await sha256(`${dest}.tmp`)) !== expected) {

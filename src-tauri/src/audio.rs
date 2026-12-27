@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
@@ -26,7 +26,6 @@ const TARGET_SAMPLE_RATE: u32 = 16_000;
 pub struct Recorder {
     stop_tx: mpsc::Sender<()>,
     result_rx: mpsc::Receiver<Vec<f32>>,
-    join: Option<std::thread::JoinHandle<()>>,
     source_rate: u32,
     source_channels: u16,
     device_name: String,
@@ -98,13 +97,17 @@ impl Recorder {
 
             let buffer = buffer_thread;
             let buffer_cb = buffer.clone();
+            let closed = Arc::new(AtomicBool::new(false));
+            let closed_cb = closed.clone();
             let stream = match device.build_input_stream(
                 config,
                 move |data: &[f32], _| {
                     let peak = data.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
                     level_cb.store(peak.to_bits(), Ordering::Relaxed);
                     if let Ok(mut buf) = buffer_cb.lock() {
-                        buf.extend_from_slice(data);
+                        if !closed_cb.load(Ordering::Relaxed) {
+                            extend(&mut buf, data);
+                        }
                     }
                 },
                 // cpal reports WASAPI's DATA_DISCONTINUITY flag as Xrun. It is
@@ -131,10 +134,13 @@ impl Recorder {
             // stop. The stream (and everything COM-related underneath it
             // on Windows) is created, lives, and dies right here.
             let _ = stop_rx.recv();
-            drop(stream);
-            let mut interleaved = buffer.lock().map(|b| b.clone()).unwrap_or_default();
-            // Cryptographic memory hygiene: zeroize shared capture buffer
+            // The recording is handed over first and the stream closed after it: closing takes Windows about 135 ms, and
+            // no sound arrives in that time (measured 2026-12-25), so every dictation waited for nothing.
+            let mut interleaved = Vec::new();
             if let Ok(mut buf) = buffer.lock() {
+                closed.store(true, Ordering::Relaxed);
+                interleaved = buf.clone();
+                // Cryptographic memory hygiene: zeroize shared capture buffer
                 buf.fill(0.0);
                 buf.clear();
             }
@@ -147,13 +153,13 @@ impl Recorder {
             mono.fill(0.0);
             mono.clear();
             let _ = result_tx.send(resampled);
+            drop(stream);
         });
 
         match ready_rx.recv() {
             Ok(Ok((device_name, source_rate, source_channels))) => Ok(Self {
                 stop_tx,
                 result_rx,
-                join: Some(join),
                 source_rate,
                 source_channels,
                 device_name,
@@ -193,13 +199,9 @@ impl Recorder {
 
     /// Stops capture and returns mono 16kHz f32 samples, resampled from
     /// whatever the device actually recorded at.
-    pub fn stop(mut self) -> Vec<f32> {
+    pub fn stop(self) -> Vec<f32> {
         let _ = self.stop_tx.send(());
-        let samples = self.result_rx.recv().unwrap_or_default();
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
-        samples
+        self.result_rx.recv().unwrap_or_default()
     }
 }
 
@@ -283,9 +285,9 @@ impl LiveTap {
         let mut mono = to_mono(&fresh, self.channels as u16);
         zeroize_samples(&mut fresh);
         if self.source_rate == TARGET_SAMPLE_RATE {
-            st.out.extend_from_slice(&mono);
+            extend(&mut st.out, &mono);
         } else {
-            st.pending.extend_from_slice(&mono);
+            extend(&mut st.pending, &mono);
             let n_full = st.pending.len() / RESAMPLE_CHUNK * RESAMPLE_CHUNK;
             let Some(rs) = st.resampler.as_mut() else {
                 st.failed = true;
@@ -294,7 +296,7 @@ impl LiveTap {
             for chunk in st.pending[..n_full].chunks(RESAMPLE_CHUNK) {
                 let mut input = [chunk.to_vec()];
                 match rs.process(&input, None) {
-                    Ok(mut r) => st.out.append(&mut r[0]),
+                    Ok(r) => extend(&mut st.out, &Wiped(r.into_iter().next().unwrap_or_default()).0),
                     Err(_) => {
                         st.failed = true;
                         return None;
@@ -342,7 +344,7 @@ fn resample_to_16k(samples: &[f32], source_rate: u32) -> Vec<f32> {
     for chunk in padded.0.chunks(chunk_size) {
         let mut input = [chunk.to_vec()];
         match resampler.process(&input, None) {
-            Ok(mut result) => out.append(&mut result[0]),
+            Ok(result) => extend(&mut out, &Wiped(result.into_iter().next().unwrap_or_default()).0),
             Err(e) => log::error!("Ivy: resample chunk failed: {e}"),
         }
         zeroize_samples(&mut input[0]);
@@ -400,6 +402,17 @@ pub fn zeroize_samples(samples: &mut [f32]) {
     std::hint::black_box(&*samples);
 }
 
+/// `extend_from_slice` for audio. A list that outgrows its place in memory moves, and by itself leaves what it held behind.
+fn extend(samples: &mut Vec<f32>, more: &[f32]) {
+    if samples.len() + more.len() > samples.capacity() {
+        let mut larger = Vec::with_capacity((samples.len() + more.len()) * 2);
+        larger.extend_from_slice(samples);
+        zeroize_samples(samples);
+        *samples = larger;
+    }
+    samples.extend_from_slice(more);
+}
+
 /// An intermediate copy of the audio that is zeroed when it goes out of scope, on every return path.
 pub struct Wiped(pub Vec<f32>);
 
@@ -418,6 +431,19 @@ impl Drop for Wiped {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What closing the microphone costs, and what it still records.
+    #[test]
+    #[ignore]
+    fn closing_the_microphone() {
+        for secs in [1, 2, 1, 3] {
+            let r = Recorder::start("").expect("microphone");
+            std::thread::sleep(std::time::Duration::from_millis(secs * 1000 + 137));
+            let t = std::time::Instant::now();
+            let n = r.stop().len();
+            println!("{:.2} s kept, stop took {} ms", n as f64 / 16_000.0, t.elapsed().as_millis());
+        }
+    }
 
     #[test]
     fn test_audio_normalization() {

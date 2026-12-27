@@ -31,7 +31,7 @@ Right after Ivy types, a small slider shows: Original, Grammar, Formal. Slide it
 
 Everything happens on your own computer. No account, no subscription, no cloud. Your voice never leaves your PC.
 
-One small speech model (a fine-tune of Qwen3-ASR-1.7B) hears you and cleans up in a single pass, so it stays fast: about a third of a second for a 15-second dictation on a graphics card, about 3 seconds on the processor alone.
+One small speech model (a fine-tune of Qwen3-ASR-1.7B) hears you and cleans up in a single pass, so it stays fast: about a third of a second for a 15-second dictation on a graphics card, about one second on a recent processor alone.
 
 Free to use, with all of its source code public on GitHub.
 
@@ -45,7 +45,20 @@ Free to use, with all of its source code public on GitHub.
 - Hands-free mode for dictations up to 5 minutes
 - Personal dictionary and snippets for names, jargon and saved text
 - 100% offline: no account, no cloud, history deletes itself after 24 hours
-- Runs on any NVIDIA, AMD or Intel graphics card, or on the CPU alone
+- Runs on NVIDIA, AMD or Intel graphics, or on the processor alone: Ivy times your PC and says what is best for it
+
+## What's new in this version (0.4.1, max 1,500 characters)
+
+(The Store goes from 0.3.1 straight to 0.4.1, so this covers both versions.)
+
+- Original | Grammar | Formal: right after Ivy types, a small slider fixes the grammar or makes the text formal, in place. Original brings your words back. It replaces the tones and Touch Up (one optional 2.7 GB download)
+- A new look, and a new setup that starts at once
+- Ivy times your own PC and says what is best for it: Both together, Processor or Graphics card. Settings > Performance shows the seconds and the memory of each
+- Much faster, also without a graphics card: Ivy writes while you are still talking, so long dictations are ready in seconds
+- Less RAM, and your graphics card stays free for games and video editing if you want that
+- Snippets are found more often, and the dictionary no longer changes words it has nothing to do with
+- Fixed: long texts without commas and full stops; nothing written with several hundred words in the dictionary; long waits when the charger was plugged in or out while talking; memory that stayed in use after a cancelled dictation
+- Better with the keyboard, screen readers and very large text
 
 ## Search terms (max 7)
 

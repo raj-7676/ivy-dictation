@@ -98,7 +98,7 @@ fn punctuation_line(line: &str) -> String {
     let mut i = 0;
     while i < toks.len() {
         let prev = out.last().map(|t| core_lower(t)).unwrap_or_default();
-        let prev_ends_clause = out.last().map_or(true, |t| t.ends_with(|c: char| matches!(c, '.' | '?' | '!' | ':' | ';')));
+        let prev_ends_clause = out.last().is_none_or(|t| t.ends_with(['.', '?', '!', ':', ';']));
         // C3 quotes and brackets (two- and three-word commands)
         let pair = (lower[i].as_str(), lower.get(i + 1).map(|s| s.as_str()).unwrap_or(""), lower.get(i + 2).map(|s| s.as_str()).unwrap_or(""));
         let bracket = match pair {
@@ -135,17 +135,17 @@ fn punctuation_line(line: &str) -> String {
             let bare = toks[i..i + used].iter().all(|t| split3(t).0.is_empty());
             let allowed = !out.is_empty() && bare && !DETERMINERS.contains(&prev.as_str()) && !prev_ends_clause && {
                 if mark == "." {
-                    let next_cap = after.map_or(true, |t| t.chars().next().map_or(false, |c| c.is_uppercase()));
+                    let next_cap = after.is_none_or(|t| t.chars().next().is_some_and(|c| c.is_uppercase()));
                     !PERIOD_NOUN.contains(&prev.as_str()) && next_cap
                 } else if mark == ":" {
-                    !after.map_or(false, |t| COLON_NOUN_NEXT.contains(&core_lower(t).as_str()))
+                    !after.is_some_and(|t| COLON_NOUN_NEXT.contains(&core_lower(t).as_str()))
                 } else {
                     true
                 }
             };
             if allowed {
                 let last = out.last_mut().unwrap();
-                let last_trimmed = last.trim_end_matches(|c: char| matches!(c, ',' | '.' | ';' | ':')).to_string();
+                let last_trimmed = last.trim_end_matches([',', '.', ';', ':']).to_string();
                 *last = format!("{last_trimmed}{mark}");
                 // a command token may carry punctuation the ASR added ("period." / "comma,")
                 i += used;
@@ -174,7 +174,7 @@ fn lists(text: &str) -> String {
         let mut i = 0;
         while i < toks.len() {
             let w = core_lower(toks[i]);
-            let starts = out.is_empty() || out.last().map_or(false, |t| t.ends_with(|c: char| matches!(c, '.' | '?' | '!' | ':')));
+            let starts = out.is_empty() || out.last().is_some_and(|t| t.ends_with(['.', '?', '!', ':']));
             if starts && w == "bullet" && toks.get(i + 1).map(|t| core_lower(t)) == Some("point".into()) && i + 2 < toks.len() {
                 out.push("\n•".into());
                 i += 2;

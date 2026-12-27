@@ -1445,7 +1445,7 @@ bool llama_model_loader::load_all_data(
     std::vector<void *> host_ptrs;
     size_t buffer_idx = 0; // buffer to use for async loads
     ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
-        if (use_mmap || check_tensors) {
+        if (check_tensors) {
             return nullptr;
         }
         // When not using mmaped io use async uploads from pinned memory to GPU memory.
@@ -1461,6 +1461,12 @@ bool llama_model_loader::load_all_data(
         if (!dev) {
             LLAMA_LOG_DEBUG("%s: no device found for buffer type %s for async uploads\n", func,
                 ggml_backend_buft_name(buft));
+            return nullptr;
+        }
+
+        // IVY PATCH: a card with memory of its own is filled this way also when the file is mapped: twice as fast as copying
+        // out of the mapping. What stays on the processor is still read from the mapping, so it takes no memory of its own.
+        if (use_mmap && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
             return nullptr;
         }
 
@@ -1540,7 +1546,7 @@ bool llama_model_loader::load_all_data(
 
         size_t n_size = ggml_nbytes(cur);
 
-        if (use_mmap) {
+        if (use_mmap && !(upload_backend && cur->data)) { // IVY PATCH
             const auto & mapping = mappings.at(weight->idx);
             ggml_backend_buffer_t buf_mmap = nullptr;
             if (bufs.count(weight->idx)) {

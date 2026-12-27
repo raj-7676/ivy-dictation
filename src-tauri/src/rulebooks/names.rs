@@ -151,7 +151,7 @@ pub fn sentence_caps(text: &str) -> String {
             let token_end = chars[i..].iter().position(|ch| ch.is_whitespace()).map_or(chars.len(), |p| i + p);
             let token: String = chars[i..token_end].iter().collect();
             let looks_like_code = token.contains('@') || token.contains("://") || token.starts_with("www.")
-                || token.trim_end_matches(|ch: char| matches!(ch, '.' | ',' | '?' | '!')).contains('.')
+                || token.trim_end_matches(['.', ',', '?', '!']).contains('.')
                 || token.contains('_') || token.starts_with('`');
             if !looks_like_code {
                 chars[i] = c.to_uppercase().next().unwrap_or(c);
@@ -161,9 +161,7 @@ pub fn sentence_caps(text: &str) -> String {
             || (c == '.' && (i + 1 == chars.len() || chars[i + 1].is_whitespace()) && !is_abbrev_dot(&chars, i))
         {
             cap_next = true;
-        } else if !c.is_whitespace() && !matches!(c, '"' | '\'' | '(' | '•') && !c.is_ascii_digit() {
-            cap_next = false;
-        } else if c.is_ascii_digit() {
+        } else if !c.is_whitespace() && !matches!(c, '"' | '\'' | '(' | '•') {
             cap_next = false;
         }
         // the pronoun I
@@ -173,7 +171,7 @@ pub fn sentence_caps(text: &str) -> String {
             let standalone = match next {
                 None => true,
                 Some(n) if n.is_whitespace() || matches!(n, ',' | '.' | '?' | '!' | ')' | ';' | ':') => true,
-                Some('\'') | Some('’') => chars.get(i + 2).map_or(false, |a| matches!(a, 'm' | 'v' | 'l' | 'd')),
+                Some('\'') | Some('’') => chars.get(i + 2).is_some_and(|a| matches!(a, 'm' | 'v' | 'l' | 'd')),
                 _ => false,
             };
             if standalone {

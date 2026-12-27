@@ -622,17 +622,18 @@ bool mtmd_audio_preprocessor_whisper::preprocess(const float *                 s
 }
 
 // IVY PATCH (live transcription): see mtmd_ivy_pin_mel_max in mtmd.h.
-static std::atomic<bool>   g_ivy_mel_max_pinned{false};
-static std::atomic<double> g_ivy_mel_max_value{0.0};
-static std::atomic<double> g_ivy_last_mel_max{0.0};
+// Per thread: while Ivy moves to another device, a dictation on the old engine and the new one's practice run overlap.
+static thread_local bool   g_ivy_mel_max_pinned = false;
+static thread_local double g_ivy_mel_max_value  = 0.0;
+static thread_local double g_ivy_last_mel_max   = 0.0;
 
 void mtmd_ivy_pin_mel_max(bool pinned, double value) {
-    g_ivy_mel_max_value.store(value);
-    g_ivy_mel_max_pinned.store(pinned);
+    g_ivy_mel_max_value  = value;
+    g_ivy_mel_max_pinned = pinned;
 }
 
 double mtmd_ivy_last_mel_max(void) {
-    return g_ivy_last_mel_max.load();
+    return g_ivy_last_mel_max;
 }
 
 //
@@ -701,9 +702,9 @@ bool mtmd_audio_preprocessor_qwen3a::preprocess(const float *                 sa
         }
         // IVY PATCH (live transcription): report the clip-wide maximum, and let Ivy pin it, so 8 s windows
         // encoded while the speaker is still talking use the same normalization as the finished recording.
-        g_ivy_last_mel_max.store(mmax);
-        if (g_ivy_mel_max_pinned.load()) {
-            mmax = g_ivy_mel_max_value.load();
+        g_ivy_last_mel_max = mmax;
+        if (g_ivy_mel_max_pinned) {
+            mmax = g_ivy_mel_max_value;
         }
         mmax -= 8.0;
         for (float & v : mel_full.data) {

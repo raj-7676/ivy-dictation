@@ -81,6 +81,8 @@ llama_model_qwen3vl::graph::graph(const llama_model & model, const llm_graph_par
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     for (int il = 0; il < n_layer; ++il) {
+        res->t_layer_inp[il] = inpL; // IVY PATCH: read by the helper model (tools/mtmd/ivy-helper.cpp)
+
         ggml_tensor * inpSA = inpL;
 
         // norm
@@ -193,4 +195,14 @@ llama_model_qwen3vl::graph::graph(const llama_model & model, const llm_graph_par
     res->t_logits = cur;
 
     ggml_build_forward_expand(gf, cur);
+
+    // IVY PATCH: a pass with an output for every one of its few tokens checks guessed tokens (src-tauri/src/live.rs).
+    // It has to add up like a pass of one token does, or the text changes (1.3% of the words, 2026-12-25).
+    if (n_tokens > 1 && n_outputs == n_tokens) {
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            if (ggml_graph_node(gf, i)->op == GGML_OP_MUL_MAT) {
+                ggml_mul_mat_set_prec(ggml_graph_node(gf, i), GGML_PREC_F32);
+            }
+        }
+    }
 }
