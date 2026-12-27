@@ -57,7 +57,7 @@
       overflow-x: hidden;
     }
     a { color: inherit; }
-    img, video { max-width: 100%; display: block; }
+    img { max-width: 100%; display: block; }
     .wrap { max-width: 1200px; margin: 0 auto; padding: 0 24px; }
     h1, h2, h3 { margin: 0; font-weight: 800; }
     h1, h2 { font-family: 'Syne', sans-serif; letter-spacing: -0.02em; }
@@ -148,17 +148,7 @@
     .film-head { display: flex; align-items: end; justify-content: space-between; gap: 24px; margin-bottom: 36px; }
     .player { position: relative; border-radius: var(--r-panel); overflow: hidden; border: 1px solid var(--line-2);
               background: #000; aspect-ratio: 16 / 9; box-shadow: 0 40px 120px rgba(255, 107, 0, 0.08); }
-    .player video { width: 100%; height: 100%; object-fit: cover; }
-    .play { position: absolute; inset: 0; display: grid; place-items: end start; padding: 0 0 28px 28px;
-            background: linear-gradient(180deg, transparent 60%, rgba(10, 8, 14, 0.55));
-            border: 0; cursor: pointer; color: var(--text); transition: background .3s; }
-    .play span { display: inline-flex; align-items: center; gap: 12px; padding: 16px 26px 16px 18px; border-radius: 999px;
-                 background: rgba(10, 8, 14, 0.7); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
-                 border: 1px solid var(--line-2); font-weight: 600; transition: transform .3s var(--ease); }
-    .play span i { width: 40px; height: 40px; border-radius: 999px; background: var(--accent); color: #160a00;
-                   display: grid; place-items: center; font-size: 18px; }
-    .play:hover span { transform: scale(1.04); }
-    .player.playing .play { display: none; }
+    .player img { width: 100%; height: 100%; object-fit: cover; }
 
     /* Corrections */
     .fixes { margin-top: 56px; display: grid; gap: 4px; }
@@ -252,7 +242,7 @@
       html { scroll-behavior: auto; }
       .reveal { opacity: 1; transform: none; transition: none; }
       .caret { animation: none; }
-      .cell, .btn, .play span { transition: none; }
+      .cell, .btn { transition: none; }
     }
 
     @media (max-width: 960px) {
@@ -281,9 +271,6 @@
       .said-text { font-size: 17px; min-height: 84px; }
       .typed-text { font-size: 18px; }
       .film-head { flex-direction: column; align-items: start; }
-      .play { padding: 0 0 12px 12px; }
-      .play span { padding: 8px 14px 8px 8px; font-size: 14px; }
-      .play span i { width: 30px; height: 30px; font-size: 14px; }
       .fix { grid-template-columns: 1fr; gap: 8px; padding: 22px 0; }
       .fix .arrow { transform: rotate(90deg); width: max-content; }
       .bento { grid-template-columns: 1fr; }
@@ -355,11 +342,8 @@
           <h2 class="reveal">See it <em>work.</em></h2>
           <p class="lead reveal" style="--i:1;margin:0;max-width:34ch">Hold a key, talk, let go. Clean text lands in whatever app you were typing in.</p>
         </div>
-        <div class="player reveal" id="player">
-          <video id="film" preload="none" poster="ivy-film-poster.webp" playsinline>
-            <source src="ivy-trailer.mp4" type="video/mp4">
-          </video>
-          <button class="play" id="play"><span><i class="ph-fill ph-play"></i>Watch the trailer</span></button>
+        <div class="player reveal">
+          <img src="ivy-in-use.webp" width="1920" height="1080" loading="lazy" alt="An email written with Ivy. Below it, Ivy's slider: Original, Grammar, Formal.">
         </div>
       </div>
     </section>
@@ -511,14 +495,6 @@
     const io = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); } }),
       { rootMargin: '0px 0px -8% 0px' });
     document.querySelectorAll('.reveal').forEach(el => io.observe(el));
-
-    // Film: poster with a play button, real controls once playing.
-    const film = document.getElementById('film');
-    document.getElementById('play').addEventListener('click', () => {
-      document.getElementById('player').classList.add('playing');
-      film.controls = true;
-      film.play();
-    });
 
     // Copy the install command.
     document.querySelectorAll('.copy').forEach(b => b.addEventListener('click', async () => {
